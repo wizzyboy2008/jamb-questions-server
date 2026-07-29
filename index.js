@@ -9,13 +9,24 @@ const PORT = process.env.PORT || 3000;
 const MYQUEST_BASE_URL = 'https://api.myquest.com.ng/api/questions';
 const API_KEY = process.env.MYQUEST_API_KEY;
 
-// Middleware
-app.use(cors()); // Configure allowed origins here for production if needed
+// 1. Fully open CORS configuration to fix browser preflight issues
+app.use(cors({
+  origin: '*',
+  methods: ['GET', 'POST', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization']
+}));
+
 app.use(express.json());
 
 // Helper function to handle external MyQuest requests
-async function callMyQuestAPI(endpointQuery, body = {}) {
+async function callMyQuestAPI(endpointQuery = '', body = {}) {
   const url = `${MYQUEST_BASE_URL}${endpointQuery}`;
+
+  if (!API_KEY) {
+    console.error("CRITICAL ERROR: MYQUEST_API_KEY is not set in environment variables!");
+  }
+
+  console.log(`[PROXY REQUEST] Fetching: ${url} with body:`, JSON.stringify(body));
 
   const response = await fetch(url, {
     method: 'POST',
@@ -23,15 +34,22 @@ async function callMyQuestAPI(endpointQuery, body = {}) {
       'Authorization': `Bearer ${API_KEY}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify(body),
+    body: Object.keys(body).length > 0 ? JSON.stringify(body) : undefined,
   });
 
+  const responseText = await response.text();
+
   if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`MyQuest API error (${response.status}): ${errorText}`);
+    console.error(`[PROXY ERROR] Status ${response.status}: ${responseText}`);
+    throw new Error(`MyQuest API error (${response.status}): ${responseText}`);
   }
 
-  return response.json();
+  try {
+    return JSON.parse(responseText);
+  } catch (e) {
+    console.error("[PROXY ERROR] Non-JSON response received:", responseText);
+    throw new Error("Invalid response format received from upstream API");
+  }
 }
 
 // 1. Get Exam List
@@ -47,7 +65,7 @@ app.post('/api/exams', async (req, res) => {
 // 2. Get Exam Year ID List
 app.post('/api/years', async (req, res) => {
   try {
-    const { exam } = req.body; // e.g., { exam: "JAMB" }
+    const { exam } = req.body;
     const data = await callMyQuestAPI('?get=exam_year_id', { exam });
     res.json(data);
   } catch (error) {
@@ -72,12 +90,13 @@ app.post('/api/questions', async (req, res) => {
     const { exam, exam_year_id, subject, page } = req.body;
     const data = await callMyQuestAPI('', {
       exam,
-      exam_year_id,
+      exam_year_id: String(exam_year_id), // MyQuest documentation expects string or number
       subject,
       page: page || 1,
     });
     res.json(data);
   } catch (error) {
+    console.error("Error in /api/questions route:", error.message);
     res.status(500).json({ success: false, message: error.message });
   }
 });
