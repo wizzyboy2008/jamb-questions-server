@@ -111,7 +111,7 @@ app.post('/api/questions', async (req, res) => {
     }
 
     const payload = {
-      exam,
+      exam: String(exam).toUpperCase(),
       exam_year_id: String(exam_year_id),
       subject: String(subject),
       page: page ? Number(page) : 1
@@ -121,6 +121,43 @@ app.post('/api/questions', async (req, res) => {
     res.json(data);
   } catch (error) {
     console.error("Error in /api/questions route:", error.message);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// 5. Batch Questions Endpoint (Handles paginated/multi-fetch seamlessly from server-side)
+app.post('/api/waec-batch', async (req, res) => {
+  try {
+    const { exam = "WAEC", exam_year_id, subject, pages = 1 } = req.body;
+
+    if (!exam_year_id || !subject) {
+      return res.status(400).json({ 
+        success: false, 
+        message: "Missing required parameters: exam_year_id and subject are required." 
+      });
+    }
+
+    const requests = Array.from({ length: pages }, (_, index) => {
+      const payload = {
+        exam: String(exam).toUpperCase(),
+        exam_year_id: String(exam_year_id),
+        subject: String(subject),
+        page: index + 1
+      };
+      return callMyQuestAPI('', payload).catch(err => {
+        console.warn(`Failed page ${index + 1}:`, err.message);
+        return null;
+      });
+    });
+
+    const results = await Promise.all(requests);
+    const validQuestions = results
+      .filter(res => res && res.data)
+      .flatMap(res => res.data);
+
+    res.json({ success: true, count: validQuestions.length, data: validQuestions });
+  } catch (error) {
+    console.error("Error in /api/waec-batch route:", error.message);
     res.status(500).json({ success: false, message: error.message });
   }
 });
