@@ -8,6 +8,7 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 const MYQUEST_BASE_URL = 'https://api.myquest.com.ng/api/questions';
 const API_KEY = process.env.MYQUEST_API_KEY;
+const ALOC_API_KEY = process.env.ALOC_API_KEY || "QB-80cbf17c4627dffc";
 
 // 1. Fully open CORS configuration to fix browser preflight issues
 app.use(cors({
@@ -98,7 +99,7 @@ app.post('/api/subjects', async (req, res) => {
   }
 });
 
-// 4. Get Exam Questions Endpoint
+// 4. Get Exam Questions Endpoint (MyQuest - JAMB)
 app.post('/api/questions', async (req, res) => {
   try {
     const { exam, exam_year_id, subject, page } = req.body;
@@ -111,7 +112,7 @@ app.post('/api/questions', async (req, res) => {
     }
 
     const payload = {
-      exam: String(exam).toUpperCase(),
+      exam,
       exam_year_id: String(exam_year_id),
       subject: String(subject),
       page: page ? Number(page) : 1
@@ -125,39 +126,40 @@ app.post('/api/questions', async (req, res) => {
   }
 });
 
-// 5. Batch Questions Endpoint (Handles paginated/multi-fetch seamlessly from server-side)
-app.post('/api/waec-batch', async (req, res) => {
+// 5. WAEC Endpoint (ALOC Proxy)
+app.post('/api/waec-questions', async (req, res) => {
   try {
-    const { exam = "WAEC", exam_year_id, subject, pages = 1 } = req.body;
+    const { subject, count = 40 } = req.body;
 
-    if (!exam_year_id || !subject) {
-      return res.status(400).json({ 
-        success: false, 
-        message: "Missing required parameters: exam_year_id and subject are required." 
-      });
+    if (!subject) {
+      return res.status(400).json({ success: false, message: "Subject parameter is required." });
     }
 
-    const requests = Array.from({ length: pages }, (_, index) => {
-      const payload = {
-        exam: String(exam).toUpperCase(),
-        exam_year_id: String(exam_year_id),
-        subject: String(subject),
-        page: index + 1
-      };
-      return callMyQuestAPI('', payload).catch(err => {
-        console.warn(`Failed page ${index + 1}:`, err.message);
-        return null;
-      });
-    });
+    console.log(`[ALOC PROXY] Fetching ${count} WAEC questions for subject: ${subject}`);
 
-    const results = await Promise.all(requests);
-    const validQuestions = results
-      .filter(res => res && res.data)
-      .flatMap(res => res.data);
+    // Fetch batch directly from ALOC on the server
+    const fetchRequests = Array.from({ length: count }, () =>
+      fetch(`https://questions.aloc.com.ng/api/v2/m?subject=${subject}&type=wassce`, {
+        headers: {
+          'AccessToken': ALOC_API_KEY,
+          'Accept': 'application/json'
+        }
+      })
+      .then(r => r.ok ? r.json() : null)
+      .catch(err => {
+        console.warn(`[ALOC ERROR] Single fetch failed: ${err.message}`);
+        return null;
+      })
+    );
+
+    const responses = await Promise.all(fetchRequests);
+    const validQuestions = responses
+      .filter(res => res && res.data && res.data.question)
+      .map(res => res.data);
 
     res.json({ success: true, count: validQuestions.length, data: validQuestions });
   } catch (error) {
-    console.error("Error in /api/waec-batch route:", error.message);
+    console.error("Error in /api/waec-questions route:", error.message);
     res.status(500).json({ success: false, message: error.message });
   }
 });
