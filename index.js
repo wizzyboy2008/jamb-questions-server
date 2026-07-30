@@ -7,6 +7,8 @@ dotenv.config();
 const app = express();
 const PORT = process.env.PORT || 3000;
 const MYQUEST_BASE_URL = 'https://api.myquest.com.ng/api/questions';
+const ALOC_BASE_URL = 'https://questions.aloc.com.ng/api/v2/q';
+
 const API_KEY = process.env.MYQUEST_API_KEY;
 const ALOC_API_KEY = process.env.ALOC_API_KEY || "QB-80cbf17c4627dffc";
 
@@ -31,8 +33,8 @@ async function callMyQuestAPI(endpointQuery = '', body = {}) {
     console.error("CRITICAL ERROR: MYQUEST_API_KEY is not set in environment variables!");
   }
 
-  console.log(`[PROXY REQUEST] POST ${url}`);
-  console.log(`[PROXY BODY]`, JSON.stringify(body));
+  console.log(`[MYQUEST PROXY] POST ${url}`);
+  console.log(`[MYQUEST BODY]`, JSON.stringify(body));
 
   const response = await fetch(url, {
     method: 'POST',
@@ -41,25 +43,25 @@ async function callMyQuestAPI(endpointQuery = '', body = {}) {
       'Content-Type': 'application/json',
       'Accept': 'application/json'
     },
-    body: JSON.stringify(body) // Always send valid JSON string body
+    body: JSON.stringify(body)
   });
 
   const responseText = await response.text();
 
   if (!response.ok) {
-    console.error(`[PROXY ERROR] Status ${response.status}: ${responseText}`);
+    console.error(`[MYQUEST ERROR] Status ${response.status}: ${responseText}`);
     throw new Error(`MyQuest API error (${response.status}): ${responseText}`);
   }
 
   try {
     return JSON.parse(responseText);
   } catch (e) {
-    console.error("[PROXY ERROR] Non-JSON response received:", responseText);
+    console.error("[MYQUEST ERROR] Non-JSON response received:", responseText);
     throw new Error("Invalid JSON response received from MyQuest API");
   }
 }
 
-// 1. Get Exam List Endpoint
+// 1. Get Exam List Endpoint (MyQuest)
 app.post('/api/exams', async (req, res) => {
   try {
     const data = await callMyQuestAPI('?get=exam', {});
@@ -70,7 +72,7 @@ app.post('/api/exams', async (req, res) => {
   }
 });
 
-// 2. Get Exam Year ID List Endpoint
+// 2. Get Exam Year ID List Endpoint (MyQuest)
 app.post('/api/years', async (req, res) => {
   try {
     const { exam } = req.body;
@@ -84,7 +86,7 @@ app.post('/api/years', async (req, res) => {
   }
 });
 
-// 3. Get Exam Subject List Endpoint
+// 3. Get Exam Subject List Endpoint (MyQuest)
 app.post('/api/subjects', async (req, res) => {
   try {
     const { exam, exam_year_id } = req.body;
@@ -126,38 +128,59 @@ app.post('/api/questions', async (req, res) => {
   }
 });
 
-// 5. WAEC Endpoint (ALOC Proxy)
+// 5. WAEC/ALOC Questions Endpoint (ALOC Proxy)
 app.post('/api/waec-questions', async (req, res) => {
   try {
-    const { subject, count = 40 } = req.body;
+    const { subject, count = 40, type = 'wassce' } = req.body;
 
     if (!subject) {
       return res.status(400).json({ success: false, message: "Subject parameter is required." });
     }
 
-    console.log(`[ALOC PROXY] Fetching ${count} WAEC questions for subject: ${subject}`);
+    const alocUrl = `${ALOC_BASE_URL}/${count}?subject=${encodeURIComponent(subject)}&type=${encodeURIComponent(type)}`;
+    console.log(`[ALOC PROXY] Fetching questions: ${alocUrl}`);
 
-    // Fetch batch directly from ALOC on the server
-    const fetchRequests = Array.from({ length: count }, () =>
-      fetch(`https://questions.aloc.com.ng/api/v2/m?subject=${subject}&type=wassce`, {
-        headers: {
-          'AccessToken': ALOC_API_KEY,
-          'Accept': 'application/json'
-        }
-      })
-      .then(r => r.ok ? r.json() : null)
-      .catch(err => {
-        console.warn(`[ALOC ERROR] Single fetch failed: ${err.message}`);
-        return null;
-      })
-    );
+    const response = await fetch(alocUrl, {
+      method: 'GET',
+      headers: {
+        'AccessToken': ALOC_API_KEY,
+        'Accept': 'application/json'
+      }
+    });
 
-    const responses = await Promise.all(fetchRequests);
-    const validQuestions = responses
-      .filter(res => res && res.data && res.data.question)
-      .map(res => res.data);
+    const responseText = await response.text();
 
-    res.json({ success: true, count: validQuestions.length, data: validQuestions });
+    if (!response.ok) {
+      console.error(`[ALOC ERROR] Status ${response.status}: ${responseText}`);
+      return res.status(response.status).json({ 
+        success: false, 
+        message: `ALOC API Error: ${response.statusText}` 
+      });
+    }
+
+    let parsedData;
+    try {
+      parsedData = JSON.parse(responseText);
+    } catch (e) {
+      return res.status(500).json({ success: false, message: "Invalid JSON returned by ALOC API." });
+    }
+
+    // ALOC can return data as an array of items or as a single object
+    let rawList = parsedData.data;
+    let questions = [];
+
+    if (Array.isArray(rawList)) {
+      questions = rawList.map(item => (item && item.data ? item.data : item));
+    } else if (rawList && typeof rawList === 'object') {
+      questions = [rawList.data ? rawList.data : rawList];
+    }
+
+    res.json({ 
+      success: true, 
+      count: questions.length, 
+      data: questions 
+    });
+
   } catch (error) {
     console.error("Error in /api/waec-questions route:", error.message);
     res.status(500).json({ success: false, message: error.message });
