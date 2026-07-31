@@ -165,7 +165,6 @@ app.post('/api/waec-questions', async (req, res) => {
       return res.status(500).json({ success: false, message: "Invalid JSON returned by ALOC API." });
     }
 
-    // ALOC can return data as an array of items or as a single object
     let rawList = parsedData.data;
     let questions = [];
 
@@ -187,12 +186,70 @@ app.post('/api/waec-questions', async (req, res) => {
   }
 });
 
+// 6. Dedicated Post-UTME Endpoint (ALOC Proxy) -> ADDED HERE
+app.post('/api/post-utme-questions', async (req, res) => {
+  try {
+    const { subject, count = 40 } = req.body;
+
+    if (!subject) {
+      return res.status(400).json({ success: false, message: "Subject parameter is required." });
+    }
+
+    const alocUrl = `${ALOC_BASE_URL}/${count}?subject=${encodeURIComponent(subject)}&type=post-utme`;
+    console.log(`[ALOC PROXY] Fetching Post-UTME questions: ${alocUrl}`);
+
+    const response = await fetch(alocUrl, {
+      method: 'GET',
+      headers: {
+        'AccessToken': ALOC_API_KEY,
+        'Accept': 'application/json'
+      }
+    });
+
+    const responseText = await response.text();
+
+    if (!response.ok) {
+      console.error(`[ALOC ERROR] Status ${response.status}: ${responseText}`);
+      return res.status(response.status).json({ 
+        success: false, 
+        message: `ALOC API Error: ${response.statusText}` 
+      });
+    }
+
+    let parsedData;
+    try {
+      parsedData = JSON.parse(responseText);
+    } catch (e) {
+      return res.status(500).json({ success: false, message: "Invalid JSON returned by ALOC API." });
+    }
+
+    let rawList = parsedData.data;
+    let questions = [];
+
+    if (Array.isArray(rawList)) {
+      questions = rawList.map(item => (item && item.data ? item.data : item));
+    } else if (rawList && typeof rawList === 'object') {
+      questions = [rawList.data ? rawList.data : rawList];
+    }
+
+    res.json({ 
+      success: true, 
+      count: questions.length, 
+      data: questions 
+    });
+
+  } catch (error) {
+    console.error("Error in /api/post-utme-questions route:", error.message);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
 // Health check endpoint for Render monitoring
 app.get('/health', (req, res) => {
   res.status(200).send('OK');
 });
 
-// Global fallback handler for unmatched routes
+// Global fallback handler for unmatched routes (ALWAYS LAST)
 app.use((req, res) => {
   res.status(404).json({ success: false, message: "Route not found on proxy server." });
 });
