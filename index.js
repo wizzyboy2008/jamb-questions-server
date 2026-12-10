@@ -1,259 +1,398 @@
-import express from 'express';
-import cors from 'cors';
-import dotenv from 'dotenv';
+import express from "express";
+import cors from "cors";
+import dotenv from "dotenv";
 
 dotenv.config();
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const MYQUEST_BASE_URL = 'https://api.myquest.com.ng/api/questions';
-const ALOC_BASE_URL = 'https://questions.aloc.com.ng/api/v2/q';
 
-const API_KEY = process.env.MYQUEST_API_KEY;
-const ALOC_API_KEY = process.env.ALOC_API_KEY || "QB-80cbf17c4627dffc";
+app.use(cors());
+app.use(express.json({ limit: "10mb" }));
 
-// 1. Fully open CORS configuration to fix browser preflight issues
-app.use(cors({
-  origin: '*',
-  methods: ['GET', 'POST', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization']
-}));
+const STARHUB_DATA_URL =
+  process.env.STARHUB_DATA_URL ||
+  "https://raw.githubusercontent.com/flexisystems2000/StarHub-WAEC-Mock/main/aloc-questions-2027-chapter-1-revised.json";
 
-app.use(express.json());
+const MYQUEST_BASE_URL =
+  process.env.MYQUEST_BASE_URL || "https://myquest.com.ng/api";
 
-/**
- * Helper function to handle external MyQuest requests
- * @param {string} endpointQuery - Optional query string like '?get=exam_year_id'
- * @param {object} body - Request body object
- */
-async function callMyQuestAPI(endpointQuery = '', body = {}) {
-  const url = `${MYQUEST_BASE_URL}${endpointQuery}`;
+const ALOC_BASE_URL =
+  process.env.ALOC_BASE_URL || "https://aloc.com.ng/api";
 
-  if (!API_KEY) {
-    console.error("CRITICAL ERROR: MYQUEST_API_KEY is not set in environment variables!");
+let starHubCache = null;
+let starHubCacheTime = 0;
+const CACHE_DURATION = 10 * 60 * 1000;
+
+function clean(value) {
+  return String(value ?? "").trim();
+}
+
+function normalize(value) {
+  return clean(value)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "")
+    .trim();
+}
+
+function getQuestionText(item) {
+  return (
+    item.question ||
+    item.text ||
+    item.q_text ||
+    item.q ||
+    ""
+  );
+}
+
+function normalizeOptions(item) {
+  const options = item.options || item.option || {};
+
+  if (Array.isArray(options)) {
+    return options;
   }
 
-  console.log(`[MYQUEST PROXY] POST ${url}`);
-  console.log(`[MYQUEST BODY]`, JSON.stringify(body));
+  if (typeof options === "object" && options !== null) {
+    return options;
+  }
 
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${API_KEY}`,
-      'Content-Type': 'application/json',
-      'Accept': 'application/json'
-    },
-    body: JSON.stringify(body)
-  });
+  return {};
+}
 
-  const responseText = await response.text();
+function normalizeQuestion(item, source) {
+  const question = getQuestionText(item);
+
+  const answer =
+    item.answer ??
+    item.correctAnswer ??
+    item.correct_answer ??
+    item.correct_option ??
+    item.solution ??
+    "";
+
+  return {
+    id: item.id || item._id || `${source}-${Math.random().toString(36).slice(2)}`,
+    question,
+    options: normalizeOptions(item),
+    answer,
+    correct_answer: answer,
+    explanation: item.explanation || item.solution_explanation || "",
+    subject: item.subject || "",
+    year: item.year || item.examYear || "",
+    imageUrl: item.imageUrl || item.image_url || item.image || null,
+    source,
+    needsReview: item.needsReview ?? item.needs_review ?? false,
+    reviewStatus: item.reviewStatus ?? item.review_status ?? null
+  };
+}
+
+async function fetchJson(url, headers = {}) {
+  const response = await fetch(url, { headers });
 
   if (!response.ok) {
-    console.error(`[MYQUEST ERROR] Status ${response.status}: ${responseText}`);
-    throw new Error(`MyQuest API error (${response.status}): ${responseText}`);
+    throw new Error(`Request failed: ${response.status} ${url}`);
   }
 
+  return response.json();
+}
+
+async function loadStarHub(force = false) {
+  if (
+    !force &&
+    starHubCache &&
+    Date.now() - starHubCacheTime < CACHE_DURATION
+  ) {
+    return starHubCache;
+  }
+
+  const data = await fetchJson(STARHUB_DATA_URL);
+
+  const questions = Array.isArray(data)
+    ? data
+    : data.questions || data.data || data.results || [];
+
+  if (!Array.isArray(questions)) {
+    throw new Error("StarHub returned an invalid question format.");
+  }
+
+  starHubCache = questions;
+  starHubCacheTime = Date.now();
+
+  return starHubCache;
+}
+
+function examMatches(item, exam) {
+  if (!exam) return true;
+
+  const itemExam = normalize(
+    item.examType || item.exam || item.exam_type || item.category || ""
+  );
+
+  const requested = normalize(exam);
+
+  if (!itemExam) return true;
+
+  if (requested.includes("jamb") || requested.includes("utme")) {
+    return itemExam.includes("jamb") || itemExam.includes("utme");
+  }
+
+  if (requested.includes("waec")) {
+    return itemExam.includes("waec");
+  }
+
+  if (requested.includes("postutme")) {
+    return itemExam.includes("postutme") || itemExam.includes("post utme");
+  }
+
+  if (requested.includes("neco")) {
+    return itemExam.includes("neco");
+  }
+
+  return itemExam === requested;
+}
+
+function subjectMatches(item, subject) {
+  if (!subject) return true;
+
+  return normalize(item.subject) === normalize(subject);
+}
+
+function topicMatches(item, topic) {
+  if (!topic) return true;
+
+  const itemTopic = normalize(
+    item.topic || item.chapter || item.section || ""
+  );
+
+  return !itemTopic || itemTopic === normalize(topic);
+}
+
+function deduplicate(questions) {
+  const seen = new Set();
+
+  return questions.filter(item => {
+    const key = normalize(item.question);
+
+    if (!key || seen.has(key)) return false;
+
+    seen.add(key);
+    return true;
+  });
+}
+
+async function loadMyQuestFallback(params) {
   try {
-    return JSON.parse(responseText);
-  } catch (e) {
-    console.error("[MYQUEST ERROR] Non-JSON response received:", responseText);
-    throw new Error("Invalid JSON response received from MyQuest API");
+    const url = new URL(`${MYQUEST_BASE_URL}/questions`);
+
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined && value !== null && value !== "") {
+        url.searchParams.set(key, value);
+      }
+    }
+
+    const data = await fetchJson(url.toString());
+
+    return (Array.isArray(data) ? data : data.questions || data.data || [])
+      .map(item => normalizeQuestion(item, "MyQuest"))
+      .filter(item => item.question);
+  } catch (error) {
+    console.error("[MyQuest fallback]", error.message);
+    return [];
   }
 }
 
-// 1. Get Exam List Endpoint (MyQuest)
-app.post('/api/exams', async (req, res) => {
+async function loadAlocFallback(params) {
   try {
-    const data = await callMyQuestAPI('?get=exam', {});
-    res.json(data);
-  } catch (error) {
-    console.error("Error in /api/exams route:", error.message);
-    res.status(500).json({ success: false, message: error.message });
-  }
-});
+    const url = new URL(`${ALOC_BASE_URL}/questions`);
 
-// 2. Get Exam Year ID List Endpoint (MyQuest)
-app.post('/api/years', async (req, res) => {
-  try {
-    const { exam } = req.body;
-    const data = await callMyQuestAPI('?get=exam_year_id', { 
-      exam: exam || "JAMB" 
-    });
-    res.json(data);
-  } catch (error) {
-    console.error("Error in /api/years route:", error.message);
-    res.status(500).json({ success: false, message: error.message });
-  }
-});
-
-// 3. Get Exam Subject List Endpoint (MyQuest)
-app.post('/api/subjects', async (req, res) => {
-  try {
-    const { exam, exam_year_id } = req.body;
-    const data = await callMyQuestAPI('?get=subject', { 
-      exam: exam || "JAMB", 
-      exam_year_id: String(exam_year_id) 
-    });
-    res.json(data);
-  } catch (error) {
-    console.error("Error in /api/subjects route:", error.message);
-    res.status(500).json({ success: false, message: error.message });
-  }
-});
-
-// 4. Get Exam Questions Endpoint (MyQuest - JAMB)
-app.post('/api/questions', async (req, res) => {
-  try {
-    const { exam, exam_year_id, subject, page } = req.body;
-
-    if (!exam || !exam_year_id || !subject) {
-      return res.status(400).json({ 
-        success: false, 
-        message: "Missing required parameters: exam, exam_year_id, and subject are required." 
-      });
-    }
-
-    const payload = {
-      exam,
-      exam_year_id: String(exam_year_id),
-      subject: String(subject),
-      page: page ? Number(page) : 1
-    };
-
-    const data = await callMyQuestAPI('', payload);
-    res.json(data);
-  } catch (error) {
-    console.error("Error in /api/questions route:", error.message);
-    res.status(500).json({ success: false, message: error.message });
-  }
-});
-
-// 5. WAEC/ALOC Questions Endpoint (ALOC Proxy)
-app.post('/api/waec-questions', async (req, res) => {
-  try {
-    const { subject, count = 40, type = 'wassce' } = req.body;
-
-    if (!subject) {
-      return res.status(400).json({ success: false, message: "Subject parameter is required." });
-    }
-
-    const alocUrl = `${ALOC_BASE_URL}/${count}?subject=${encodeURIComponent(subject)}&type=${encodeURIComponent(type)}`;
-    console.log(`[ALOC PROXY] Fetching questions: ${alocUrl}`);
-
-    const response = await fetch(alocUrl, {
-      method: 'GET',
-      headers: {
-        'AccessToken': ALOC_API_KEY,
-        'Accept': 'application/json'
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined && value !== null && value !== "") {
+        url.searchParams.set(key, value);
       }
-    });
-
-    const responseText = await response.text();
-
-    if (!response.ok) {
-      console.error(`[ALOC ERROR] Status ${response.status}: ${responseText}`);
-      return res.status(response.status).json({ 
-        success: false, 
-        message: `ALOC API Error: ${response.statusText}` 
-      });
     }
 
-    let parsedData;
-    try {
-      parsedData = JSON.parse(responseText);
-    } catch (e) {
-      return res.status(500).json({ success: false, message: "Invalid JSON returned by ALOC API." });
+    const headers = {};
+
+    if (process.env.ALOC_API_KEY) {
+      headers.Authorization = `Bearer ${process.env.ALOC_API_KEY}`;
     }
 
-    let rawList = parsedData.data;
-    let questions = [];
+    const data = await fetchJson(url.toString(), headers);
 
-    if (Array.isArray(rawList)) {
-      questions = rawList.map(item => (item && item.data ? item.data : item));
-    } else if (rawList && typeof rawList === 'object') {
-      questions = [rawList.data ? rawList.data : rawList];
-    }
-
-    res.json({ 
-      success: true, 
-      count: questions.length, 
-      data: questions 
-    });
-
+    return (Array.isArray(data) ? data : data.questions || data.data || [])
+      .map(item => normalizeQuestion(item, "ALOC"))
+      .filter(item => item.question);
   } catch (error) {
-    console.error("Error in /api/waec-questions route:", error.message);
-    res.status(500).json({ success: false, message: error.message });
+    console.error("[ALOC fallback]", error.message);
+    return [];
   }
-});
+}
 
-// 6. Dedicated Post-UTME Endpoint (ALOC Proxy) -> ADDED HERE
-app.post('/api/post-utme-questions', async (req, res) => {
+async function getQuestions(params, examType) {
+  const subject = params.subject || "";
+  const topic = params.topic || params.chapter || "";
+  const requestedCount = Math.min(
+    Math.max(Number(params.limit || params.count || 40), 1),
+    100
+  );
+
+  let starHubQuestions = [];
+
   try {
-    const { subject, count = 40 } = req.body;
+    const allStarHub = await loadStarHub();
 
-    if (!subject) {
-      return res.status(400).json({ success: false, message: "Subject parameter is required." });
-    }
+    starHubQuestions = allStarHub
+      .filter(item => examMatches(item, examType))
+      .filter(item => subjectMatches(item, subject))
+      .filter(item => topicMatches(item, topic))
+      // Deliberately do not filter review flags.
+      .map(item => normalizeQuestion(item, "StarHub"))
+      .filter(item => item.question);
+  } catch (error) {
+    console.error("[StarHub primary source]", error.message);
+  }
 
-    const alocUrl = `${ALOC_BASE_URL}/${count}?subject=${encodeURIComponent(subject)}&type=post-utme`;
-    console.log(`[ALOC PROXY] Fetching Post-UTME questions: ${alocUrl}`);
+  let combined = deduplicate(starHubQuestions);
 
-    const response = await fetch(alocUrl, {
-      method: 'GET',
-      headers: {
-        'AccessToken': ALOC_API_KEY,
-        'Accept': 'application/json'
-      }
-    });
+  if (combined.length < requestedCount) {
+    const missing = requestedCount - combined.length;
 
-    const responseText = await response.text();
+    let fallback = [];
 
-    if (!response.ok) {
-      console.error(`[ALOC ERROR] Status ${response.status}: ${responseText}`);
-      return res.status(response.status).json({ 
-        success: false, 
-        message: `ALOC API Error: ${response.statusText}` 
+    if (normalize(examType).includes("jamb")) {
+      fallback = await loadMyQuestFallback({
+        subject,
+        topic,
+        limit: missing
+      });
+    } else if (
+      normalize(examType).includes("waec") ||
+      normalize(examType).includes("postutme")
+    ) {
+      fallback = await loadAlocFallback({
+        exam: examType,
+        subject,
+        topic,
+        limit: missing
       });
     }
 
-    let parsedData;
-    try {
-      parsedData = JSON.parse(responseText);
-    } catch (e) {
-      return res.status(500).json({ success: false, message: "Invalid JSON returned by ALOC API." });
-    }
+    combined = deduplicate([...combined, ...fallback]);
+  }
 
-    let rawList = parsedData.data;
-    let questions = [];
+  return combined.slice(0, requestedCount);
+}
 
-    if (Array.isArray(rawList)) {
-      questions = rawList.map(item => (item && item.data ? item.data : item));
-    } else if (rawList && typeof rawList === 'object') {
-      questions = [rawList.data ? rawList.data : rawList];
-    }
+// Health check
+app.get("/health", async (req, res) => {
+  try {
+    const questions = await loadStarHub();
 
-    res.json({ 
-      success: true, 
-      count: questions.length, 
-      data: questions 
+    res.json({
+      status: "ok",
+      primarySource: "StarHub",
+      starHubQuestions: questions.length,
+      cacheDuration: "10 minutes"
     });
-
   } catch (error) {
-    console.error("Error in /api/post-utme-questions route:", error.message);
-    res.status(500).json({ success: false, message: error.message });
+    res.status(500).json({
+      status: "error",
+      message: error.message
+    });
   }
 });
 
-// Health check endpoint for Render monitoring
-app.get('/health', (req, res) => {
-  res.status(200).send('OK');
+// Provider information
+app.get("/api/providers", (req, res) => {
+  res.json({
+    primary: "StarHub",
+    secondary: ["MyQuest", "ALOC"],
+    supportedExams: ["JAMB", "WAEC", "POST-UTME", "NECO"],
+    reviewFlagFiltering: false
+  });
 });
 
-// Global fallback handler for unmatched routes (ALWAYS LAST)
-app.use((req, res) => {
-  res.status(404).json({ success: false, message: "Route not found on proxy server." });
+// Existing metadata endpoints
+app.get("/api/exams", async (req, res) => {
+  try {
+    const data = await fetchJson(`${MYQUEST_BASE_URL}/exams`);
+    res.json(data);
+  } catch (error) {
+    res.status(502).json({ error: error.message });
+  }
+});
+
+app.get("/api/years", async (req, res) => {
+  try {
+    const data = await fetchJson(`${MYQUEST_BASE_URL}/years`);
+    res.json(data);
+  } catch (error) {
+    res.status(502).json({ error: error.message });
+  }
+});
+
+app.get("/api/subjects", async (req, res) => {
+  try {
+    const data = await fetchJson(`${MYQUEST_BASE_URL}/subjects`);
+    res.json(data);
+  } catch (error) {
+    res.status(502).json({ error: error.message });
+  }
+});
+
+// JAMB questions
+app.post("/api/questions", async (req, res) => {
+  try {
+    const questions = await getQuestions(req.body || {}, "JAMB");
+
+    res.json({
+      success: true,
+      source: "StarHub-first",
+      count: questions.length,
+      questions
+    });
+  } catch (error) {
+    console.error("[JAMB]", error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// WAEC questions
+app.post("/api/waec-questions", async (req, res) => {
+  try {
+    const questions = await getQuestions(req.body || {}, "WAEC");
+
+    res.json({
+      success: true,
+      source: "StarHub-first",
+      count: questions.length,
+      questions
+    });
+  } catch (error) {
+    console.error("[WAEC]", error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Post-UTME questions
+app.post("/api/post-utme-questions", async (req, res) => {
+  try {
+    const questions = await getQuestions(req.body || {}, "POST-UTME");
+
+    res.json({
+      success: true,
+      source: "StarHub-first",
+      count: questions.length,
+      questions
+    });
+  } catch (error) {
+    console.error("[POST-UTME]", error);
+    res.status(500).json({ error: error.message });
+  }
 });
 
 app.listen(PORT, () => {
-  console.log(`Proxy server running on port ${PORT}`);
+  console.log(`Question server running on port ${PORT}`);
+  console.log("Primary question source: StarHub");
+  console.log("Fallback sources: MyQuest and ALOC");
 });
