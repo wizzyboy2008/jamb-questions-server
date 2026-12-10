@@ -1,3 +1,4 @@
+
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
@@ -45,16 +46,14 @@ function normalize(value) {
 
 function getArray(data) {
   if (Array.isArray(data)) return data;
-
   if (Array.isArray(data?.questions)) return data.questions;
   if (Array.isArray(data?.data)) return data.data;
   if (Array.isArray(data?.results)) return data.results;
-
   return [];
 }
 
 // =====================================================
-// UNIVERSAL QUESTION JSON NORMALIZER
+// QUESTION NORMALIZATION
 // =====================================================
 
 function getQuestionText(item) {
@@ -169,10 +168,8 @@ function normalizeQuestion(item, source) {
   const answer = normalizeAnswer(item);
 
   return {
-    // Preserve original provider fields.
     ...item,
 
-    // Standard fields.
     id:
       item.id ||
       item._id ||
@@ -333,8 +330,6 @@ function examMatches(item, exam) {
 
   const requested = normalize(exam);
 
-  // Do not assume an unclassified question belongs
-  // to every examination.
   if (!itemExam) return false;
 
   if (requested.includes("jamb") || requested.includes("utme")) {
@@ -388,6 +383,30 @@ function topicMatches(item, topic) {
   return itemTopic === normalize(topic);
 }
 
+// NEW: EXACT QUESTION NUMBER FILTER
+
+function questionNumberMatches(item, questionNumber) {
+  if (
+    questionNumber === "" ||
+    questionNumber === null ||
+    questionNumber === undefined
+  ) {
+    return true;
+  }
+
+  const itemNumber =
+    item.questionNumber ??
+    item.question_number ??
+    item.number ??
+    null;
+
+  return (
+    itemNumber !== null &&
+    String(itemNumber).trim() ===
+      String(questionNumber).trim()
+  );
+}
+
 function deduplicate(questions) {
   const seen = new Set();
 
@@ -412,7 +431,11 @@ async function loadMyQuestFallback(params) {
     );
 
     for (const [key, value] of Object.entries(params)) {
-      if (value !== undefined && value !== null && value !== "") {
+      if (
+        value !== undefined &&
+        value !== null &&
+        value !== ""
+      ) {
         url.searchParams.set(key, value);
       }
     }
@@ -422,6 +445,7 @@ async function loadMyQuestFallback(params) {
     return getArray(data)
       .map(item => normalizeQuestion(item, "MyQuest"))
       .filter(item => item.question);
+
   } catch (error) {
     console.error("[MyQuest fallback]", error.message);
     return [];
@@ -439,7 +463,11 @@ async function loadAlocFallback(params) {
     );
 
     for (const [key, value] of Object.entries(params)) {
-      if (value !== undefined && value !== null && value !== "") {
+      if (
+        value !== undefined &&
+        value !== null &&
+        value !== ""
+      ) {
         url.searchParams.set(key, value);
       }
     }
@@ -456,6 +484,7 @@ async function loadAlocFallback(params) {
     return getArray(data)
       .map(item => normalizeQuestion(item, "ALOC"))
       .filter(item => item.question);
+
   } catch (error) {
     console.error("[ALOC fallback]", error.message);
     return [];
@@ -468,6 +497,7 @@ async function loadAlocFallback(params) {
 
 async function getQuestions(params, examType) {
   const subject = params.subject || "";
+
   const year =
     params.exam_year_id ??
     params.year ??
@@ -476,6 +506,11 @@ async function getQuestions(params, examType) {
   const topic =
     params.topic ||
     params.chapter ||
+    "";
+
+  const requestedQuestionNumber =
+    params.questionNumber ??
+    params.question_number ??
     "";
 
   const requestedCount = Math.min(
@@ -489,6 +524,7 @@ async function getQuestions(params, examType) {
   let starHubQuestions = [];
 
   // STARHUB ALWAYS GETS FIRST PRIORITY.
+
   try {
     const allStarHub = await loadStarHub();
 
@@ -497,16 +533,25 @@ async function getQuestions(params, examType) {
       .filter(item => subjectMatches(item, subject))
       .filter(item => yearMatches(item, year))
       .filter(item => topicMatches(item, topic))
+      .filter(item =>
+        questionNumberMatches(item, requestedQuestionNumber)
+      )
       .map(item => normalizeQuestion(item, "StarHub"))
       .filter(item => item.question);
+
   } catch (error) {
     console.error("[StarHub primary]", error.message);
   }
 
   let combined = deduplicate(starHubQuestions);
 
-  // SECONDARY PROVIDERS ARE ONLY USED WHEN REQUIRED.
-  if (combined.length < requestedCount) {
+  // A SPECIFIC QUESTION LOOKUP MUST NOT RETURN
+  // AN UNRELATED QUESTION FROM A SECONDARY PROVIDER.
+
+  if (
+    combined.length < requestedCount &&
+    requestedQuestionNumber === ""
+  ) {
     const missing = requestedCount - combined.length;
 
     let fallback = [];
@@ -557,7 +602,7 @@ function questionResponse(res, questions) {
     source: "StarHub-first",
     count: questions.length,
 
-    // Both fields are provided for compatibility.
+    // Both fields are provided for frontend compatibility.
     data: questions,
     questions
   });
@@ -594,14 +639,17 @@ app.get("/api/providers", (req, res) => {
   res.json({
     primary: "StarHub",
     secondary: ["MyQuest", "ALOC"],
+
     supportedExams: [
       "JAMB",
       "WAEC",
       "POST-UTME",
       "NECO"
     ],
+
     normalization: "Universal Question JSON",
-    reviewFlagFiltering: false
+    reviewFlagFiltering: false,
+    questionNumberFiltering: true
   });
 });
 
@@ -616,8 +664,11 @@ app.get("/api/exams", async (req, res) => {
     );
 
     res.json(data);
+
   } catch (error) {
-    res.status(502).json({ error: error.message });
+    res.status(502).json({
+      error: error.message
+    });
   }
 });
 
@@ -628,8 +679,11 @@ app.get("/api/years", async (req, res) => {
     );
 
     res.json(data);
+
   } catch (error) {
-    res.status(502).json({ error: error.message });
+    res.status(502).json({
+      error: error.message
+    });
   }
 });
 
@@ -640,8 +694,11 @@ app.get("/api/subjects", async (req, res) => {
     );
 
     res.json(data);
+
   } catch (error) {
-    res.status(502).json({ error: error.message });
+    res.status(502).json({
+      error: error.message
+    });
   }
 });
 
@@ -722,5 +779,6 @@ app.listen(PORT, () => {
   console.log(`Question server running on port ${PORT}`);
   console.log("Primary source: StarHub");
   console.log("Secondary sources: MyQuest and ALOC");
-  console.log("Question format: Universal JSON");
+  console.log("Question format: Universal Question JSON");
+  console.log("Question number filtering: enabled");
 });
