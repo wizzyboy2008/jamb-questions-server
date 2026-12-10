@@ -10,6 +10,10 @@ const PORT = process.env.PORT || 3000;
 app.use(cors());
 app.use(express.json({ limit: "10mb" }));
 
+// =====================================================
+// DATA SOURCES
+// =====================================================
+
 const STARHUB_DATA_URL =
   process.env.STARHUB_DATA_URL ||
   "https://raw.githubusercontent.com/flexisystems2000/StarHub-WAEC-Mock/main/aloc-questions-2027-chapter-1-revised.json";
@@ -20,9 +24,14 @@ const MYQUEST_BASE_URL =
 const ALOC_BASE_URL =
   process.env.ALOC_BASE_URL || "https://aloc.com.ng/api";
 
+const CACHE_DURATION = 10 * 60 * 1000;
+
 let starHubCache = null;
 let starHubCacheTime = 0;
-const CACHE_DURATION = 10 * 60 * 1000;
+
+// =====================================================
+// GENERAL HELPERS
+// =====================================================
 
 function clean(value) {
   return String(value ?? "").trim();
@@ -31,70 +40,259 @@ function clean(value) {
 function normalize(value) {
   return clean(value)
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "")
-    .trim();
+    .replace(/[^a-z0-9]+/g, "");
 }
 
+function getArray(data) {
+  if (Array.isArray(data)) return data;
+
+  if (Array.isArray(data?.questions)) return data.questions;
+  if (Array.isArray(data?.data)) return data.data;
+  if (Array.isArray(data?.results)) return data.results;
+
+  return [];
+}
+
+// =====================================================
+// UNIVERSAL QUESTION JSON NORMALIZER
+// =====================================================
+
 function getQuestionText(item) {
-  return (
-    item.question ||
-    item.text ||
-    item.q_text ||
-    item.q ||
-    ""
-  );
+  const value =
+    item.question ??
+    item.text ??
+    item.q_text ??
+    item.q ??
+    item.prompt ??
+    "";
+
+  return typeof value === "string"
+    ? value
+    : String(value ?? "");
 }
 
 function normalizeOptions(item) {
-  const options = item.options || item.option || {};
+  const raw =
+    item.options ??
+    item.option ??
+    item.choices ??
+    item.answers ??
+    {};
 
-  if (Array.isArray(options)) {
-    return options;
+  const output = {};
+
+  if (Array.isArray(raw)) {
+    raw.forEach((value, index) => {
+      if (index < 4 && value != null) {
+        output["abcd"[index]] = value;
+      }
+    });
+
+    return output;
   }
 
-  if (typeof options === "object" && options !== null) {
-    return options;
+  if (raw && typeof raw === "object") {
+    let index = 0;
+
+    for (const [key, value] of Object.entries(raw)) {
+      const normalizedKey = normalize(key)
+        .replace(/^option/, "");
+
+      let letter = null;
+
+      if (/^[a-d]$/.test(normalizedKey)) {
+        letter = normalizedKey;
+      } else if (/^[1-4]$/.test(normalizedKey)) {
+        letter = "abcd"[Number(normalizedKey) - 1];
+      } else if (index < 4) {
+        letter = "abcd"[index];
+      }
+
+      if (letter && value != null) {
+        output[letter] = value;
+      }
+
+      index++;
+    }
   }
 
-  return {};
+  return output;
 }
 
-function normalizeQuestion(item, source) {
-  const question = getQuestionText(item);
-
-  const answer =
+function normalizeAnswer(item) {
+  const raw =
     item.answer ??
     item.correctAnswer ??
     item.correct_answer ??
+    item.correctOption ??
     item.correct_option ??
     item.solution ??
+    item.answerKey ??
+    item.answer_key ??
     "";
 
+  let value = raw;
+
+  if (raw && typeof raw === "object") {
+    value =
+      raw.option ??
+      raw.answer ??
+      raw.correctAnswer ??
+      raw.correct_answer ??
+      raw.value ??
+      "";
+  }
+
+  const answer = clean(value);
+
+  const match = answer.match(
+    /^(?:option\s*)?([a-d])(?:[\s.):-]|$)/i
+  );
+
+  return match
+    ? match[1].toUpperCase()
+    : answer;
+}
+
+function normalizeQuestion(item, source) {
+  const metadata =
+    item.metadata && typeof item.metadata === "object"
+      ? item.metadata
+      : {};
+
+  const provenance =
+    item.provenance && typeof item.provenance === "object"
+      ? item.provenance
+      : {};
+
+  const options = normalizeOptions(item);
+  const answer = normalizeAnswer(item);
+
   return {
-    id: item.id || item._id || `${source}-${Math.random().toString(36).slice(2)}`,
-    question,
-    options: normalizeOptions(item),
+    // Preserve original provider fields.
+    ...item,
+
+    // Standard fields.
+    id:
+      item.id ||
+      item._id ||
+      `${source}-${Math.random().toString(36).slice(2)}`,
+
+    question: getQuestionText(item),
+
+    options,
+    option: options,
+
     answer,
     correct_answer: answer,
-    explanation: item.explanation || item.solution_explanation || "",
-    subject: item.subject || "",
-    year: item.year || item.examYear || "",
-    imageUrl: item.imageUrl || item.image_url || item.image || null,
+
+    explanation:
+      item.explanation ??
+      item.solution_explanation ??
+      item.answerExplanation ??
+      item.answer_explanation ??
+      "",
+
+    subject:
+      item.subject ||
+      metadata.subject ||
+      "",
+
+    year:
+      item.year ??
+      item.examYear ??
+      item.exam_year ??
+      "",
+
+    examType:
+      item.examType ||
+      item.exam_type ||
+      item.exam ||
+      "",
+
+    topic:
+      item.topic ||
+      metadata.topic ||
+      "",
+
+    subtopic:
+      item.subtopic ||
+      metadata.subtopic ||
+      "",
+
+    section:
+      item.section ||
+      item.passageTitle ||
+      item.passage_title ||
+      "",
+
+    passage:
+      item.passage ??
+      item.comprehension ??
+      item.readingPassage ??
+      item.reading_passage ??
+      null,
+
+    instruction:
+      item.instruction ??
+      item.instructions ??
+      item.questionInstruction ??
+      item.question_instruction ??
+      null,
+
+    imageUrl:
+      item.imageUrl ??
+      item.image_url ??
+      item.image ??
+      item.diagramUrl ??
+      item.diagram_url ??
+      null,
+
+    questionNumber:
+      item.questionNumber ??
+      item.question_number ??
+      null,
+
+    metadata,
+    provenance,
+
     source,
-    needsReview: item.needsReview ?? item.needs_review ?? false,
-    reviewStatus: item.reviewStatus ?? item.review_status ?? null
+
+    needsReview:
+      item.needsReview ??
+      item.needs_review ??
+      metadata.needsReview ??
+      metadata.needs_review ??
+      false,
+
+    reviewStatus:
+      item.reviewStatus ??
+      item.review_status ??
+      provenance.reviewStatus ??
+      provenance.review_status ??
+      null
   };
 }
+
+// =====================================================
+// HTTP HELPERS
+// =====================================================
 
 async function fetchJson(url, headers = {}) {
   const response = await fetch(url, { headers });
 
   if (!response.ok) {
-    throw new Error(`Request failed: ${response.status} ${url}`);
+    throw new Error(
+      `Request failed: ${response.status} ${url}`
+    );
   }
 
   return response.json();
 }
+
+// =====================================================
+// STARHUB PRIMARY DATABASE
+// =====================================================
 
 async function loadStarHub(force = false) {
   if (
@@ -106,13 +304,10 @@ async function loadStarHub(force = false) {
   }
 
   const data = await fetchJson(STARHUB_DATA_URL);
+  const questions = getArray(data);
 
-  const questions = Array.isArray(data)
-    ? data
-    : data.questions || data.data || data.results || [];
-
-  if (!Array.isArray(questions)) {
-    throw new Error("StarHub returned an invalid question format.");
+  if (!questions.length) {
+    throw new Error("StarHub returned no valid questions.");
   }
 
   starHubCache = questions;
@@ -121,19 +316,30 @@ async function loadStarHub(force = false) {
   return starHubCache;
 }
 
+// =====================================================
+// QUESTION FILTERS
+// =====================================================
+
 function examMatches(item, exam) {
   if (!exam) return true;
 
   const itemExam = normalize(
-    item.examType || item.exam || item.exam_type || item.category || ""
+    item.examType ||
+    item.exam_type ||
+    item.exam ||
+    item.category ||
+    ""
   );
 
   const requested = normalize(exam);
 
-  if (!itemExam) return true;
+  // Do not assume an unclassified question belongs
+  // to every examination.
+  if (!itemExam) return false;
 
   if (requested.includes("jamb") || requested.includes("utme")) {
-    return itemExam.includes("jamb") || itemExam.includes("utme");
+    return itemExam.includes("jamb") ||
+      itemExam.includes("utme");
   }
 
   if (requested.includes("waec")) {
@@ -141,7 +347,7 @@ function examMatches(item, exam) {
   }
 
   if (requested.includes("postutme")) {
-    return itemExam.includes("postutme") || itemExam.includes("post utme");
+    return itemExam.includes("postutme");
   }
 
   if (requested.includes("neco")) {
@@ -157,14 +363,29 @@ function subjectMatches(item, subject) {
   return normalize(item.subject) === normalize(subject);
 }
 
+function yearMatches(item, year) {
+  if (!year) return true;
+
+  const itemYear =
+    item.year ??
+    item.examYear ??
+    item.exam_year;
+
+  return String(itemYear ?? "") === String(year);
+}
+
 function topicMatches(item, topic) {
   if (!topic) return true;
 
   const itemTopic = normalize(
-    item.topic || item.chapter || item.section || ""
+    item.topic ||
+    item.metadata?.topic ||
+    item.chapter ||
+    item.section ||
+    ""
   );
 
-  return !itemTopic || itemTopic === normalize(topic);
+  return itemTopic === normalize(topic);
 }
 
 function deduplicate(questions) {
@@ -180,9 +401,15 @@ function deduplicate(questions) {
   });
 }
 
+// =====================================================
+// MYQUEST SECONDARY SOURCE
+// =====================================================
+
 async function loadMyQuestFallback(params) {
   try {
-    const url = new URL(`${MYQUEST_BASE_URL}/questions`);
+    const url = new URL(
+      `${MYQUEST_BASE_URL}/questions`
+    );
 
     for (const [key, value] of Object.entries(params)) {
       if (value !== undefined && value !== null && value !== "") {
@@ -192,7 +419,7 @@ async function loadMyQuestFallback(params) {
 
     const data = await fetchJson(url.toString());
 
-    return (Array.isArray(data) ? data : data.questions || data.data || [])
+    return getArray(data)
       .map(item => normalizeQuestion(item, "MyQuest"))
       .filter(item => item.question);
   } catch (error) {
@@ -201,9 +428,15 @@ async function loadMyQuestFallback(params) {
   }
 }
 
+// =====================================================
+// ALOC SECONDARY SOURCE
+// =====================================================
+
 async function loadAlocFallback(params) {
   try {
-    const url = new URL(`${ALOC_BASE_URL}/questions`);
+    const url = new URL(
+      `${ALOC_BASE_URL}/questions`
+    );
 
     for (const [key, value] of Object.entries(params)) {
       if (value !== undefined && value !== null && value !== "") {
@@ -214,12 +447,13 @@ async function loadAlocFallback(params) {
     const headers = {};
 
     if (process.env.ALOC_API_KEY) {
-      headers.Authorization = `Bearer ${process.env.ALOC_API_KEY}`;
+      headers.Authorization =
+        `Bearer ${process.env.ALOC_API_KEY}`;
     }
 
     const data = await fetchJson(url.toString(), headers);
 
-    return (Array.isArray(data) ? data : data.questions || data.data || [])
+    return getArray(data)
       .map(item => normalizeQuestion(item, "ALOC"))
       .filter(item => item.question);
   } catch (error) {
@@ -228,32 +462,50 @@ async function loadAlocFallback(params) {
   }
 }
 
+// =====================================================
+// UNIVERSAL QUESTION RETRIEVAL
+// =====================================================
+
 async function getQuestions(params, examType) {
   const subject = params.subject || "";
-  const topic = params.topic || params.chapter || "";
+  const year =
+    params.exam_year_id ??
+    params.year ??
+    "";
+
+  const topic =
+    params.topic ||
+    params.chapter ||
+    "";
+
   const requestedCount = Math.min(
-    Math.max(Number(params.limit || params.count || 40), 1),
+    Math.max(
+      Number(params.limit || params.count || 40),
+      1
+    ),
     100
   );
 
   let starHubQuestions = [];
 
+  // STARHUB ALWAYS GETS FIRST PRIORITY.
   try {
     const allStarHub = await loadStarHub();
 
     starHubQuestions = allStarHub
       .filter(item => examMatches(item, examType))
       .filter(item => subjectMatches(item, subject))
+      .filter(item => yearMatches(item, year))
       .filter(item => topicMatches(item, topic))
-      // Deliberately do not filter review flags.
       .map(item => normalizeQuestion(item, "StarHub"))
       .filter(item => item.question);
   } catch (error) {
-    console.error("[StarHub primary source]", error.message);
+    console.error("[StarHub primary]", error.message);
   }
 
   let combined = deduplicate(starHubQuestions);
 
+  // SECONDARY PROVIDERS ARE ONLY USED WHEN REQUIRED.
   if (combined.length < requestedCount) {
     const missing = requestedCount - combined.length;
 
@@ -261,29 +513,60 @@ async function getQuestions(params, examType) {
 
     if (normalize(examType).includes("jamb")) {
       fallback = await loadMyQuestFallback({
+        exam: examType,
         subject,
+        year,
         topic,
         limit: missing
       });
+
     } else if (
       normalize(examType).includes("waec") ||
-      normalize(examType).includes("postutme")
+      normalize(examType).includes("postutme") ||
+      normalize(examType).includes("neco")
     ) {
       fallback = await loadAlocFallback({
         exam: examType,
         subject,
+        year,
         topic,
         limit: missing
       });
     }
 
-    combined = deduplicate([...combined, ...fallback]);
+    fallback = fallback
+      .filter(item => subjectMatches(item, subject))
+      .filter(item => yearMatches(item, year));
+
+    combined = deduplicate([
+      ...combined,
+      ...fallback
+    ]);
   }
 
   return combined.slice(0, requestedCount);
 }
 
-// Health check
+// =====================================================
+// RESPONSE FORMAT
+// =====================================================
+
+function questionResponse(res, questions) {
+  return res.json({
+    success: true,
+    source: "StarHub-first",
+    count: questions.length,
+
+    // Both fields are provided for compatibility.
+    data: questions,
+    questions
+  });
+}
+
+// =====================================================
+// HEALTH CHECK
+// =====================================================
+
 app.get("/health", async (req, res) => {
   try {
     const questions = await loadStarHub();
@@ -294,6 +577,7 @@ app.get("/health", async (req, res) => {
       starHubQuestions: questions.length,
       cacheDuration: "10 minutes"
     });
+
   } catch (error) {
     res.status(500).json({
       status: "error",
@@ -302,20 +586,35 @@ app.get("/health", async (req, res) => {
   }
 });
 
-// Provider information
+// =====================================================
+// PROVIDERS
+// =====================================================
+
 app.get("/api/providers", (req, res) => {
   res.json({
     primary: "StarHub",
     secondary: ["MyQuest", "ALOC"],
-    supportedExams: ["JAMB", "WAEC", "POST-UTME", "NECO"],
+    supportedExams: [
+      "JAMB",
+      "WAEC",
+      "POST-UTME",
+      "NECO"
+    ],
+    normalization: "Universal Question JSON",
     reviewFlagFiltering: false
   });
 });
 
-// Existing metadata endpoints
+// =====================================================
+// METADATA ENDPOINTS
+// =====================================================
+
 app.get("/api/exams", async (req, res) => {
   try {
-    const data = await fetchJson(`${MYQUEST_BASE_URL}/exams`);
+    const data = await fetchJson(
+      `${MYQUEST_BASE_URL}/exams`
+    );
+
     res.json(data);
   } catch (error) {
     res.status(502).json({ error: error.message });
@@ -324,7 +623,10 @@ app.get("/api/exams", async (req, res) => {
 
 app.get("/api/years", async (req, res) => {
   try {
-    const data = await fetchJson(`${MYQUEST_BASE_URL}/years`);
+    const data = await fetchJson(
+      `${MYQUEST_BASE_URL}/years`
+    );
+
     res.json(data);
   } catch (error) {
     res.status(502).json({ error: error.message });
@@ -333,66 +635,92 @@ app.get("/api/years", async (req, res) => {
 
 app.get("/api/subjects", async (req, res) => {
   try {
-    const data = await fetchJson(`${MYQUEST_BASE_URL}/subjects`);
+    const data = await fetchJson(
+      `${MYQUEST_BASE_URL}/subjects`
+    );
+
     res.json(data);
   } catch (error) {
     res.status(502).json({ error: error.message });
   }
 });
 
-// JAMB questions
+// =====================================================
+// JAMB
+// =====================================================
+
 app.post("/api/questions", async (req, res) => {
   try {
-    const questions = await getQuestions(req.body || {}, "JAMB");
+    const questions = await getQuestions(
+      req.body || {},
+      "JAMB"
+    );
 
-    res.json({
-      success: true,
-      source: "StarHub-first",
-      count: questions.length,
-      questions
-    });
+    questionResponse(res, questions);
+
   } catch (error) {
     console.error("[JAMB]", error);
-    res.status(500).json({ error: error.message });
+
+    res.status(500).json({
+      success: false,
+      error: error.message
+    });
   }
 });
 
-// WAEC questions
+// =====================================================
+// WAEC
+// =====================================================
+
 app.post("/api/waec-questions", async (req, res) => {
   try {
-    const questions = await getQuestions(req.body || {}, "WAEC");
+    const questions = await getQuestions(
+      req.body || {},
+      "WAEC"
+    );
 
-    res.json({
-      success: true,
-      source: "StarHub-first",
-      count: questions.length,
-      questions
-    });
+    questionResponse(res, questions);
+
   } catch (error) {
     console.error("[WAEC]", error);
-    res.status(500).json({ error: error.message });
+
+    res.status(500).json({
+      success: false,
+      error: error.message
+    });
   }
 });
 
-// Post-UTME questions
+// =====================================================
+// POST-UTME
+// =====================================================
+
 app.post("/api/post-utme-questions", async (req, res) => {
   try {
-    const questions = await getQuestions(req.body || {}, "POST-UTME");
+    const questions = await getQuestions(
+      req.body || {},
+      "POST-UTME"
+    );
 
-    res.json({
-      success: true,
-      source: "StarHub-first",
-      count: questions.length,
-      questions
-    });
+    questionResponse(res, questions);
+
   } catch (error) {
     console.error("[POST-UTME]", error);
-    res.status(500).json({ error: error.message });
+
+    res.status(500).json({
+      success: false,
+      error: error.message
+    });
   }
 });
+
+// =====================================================
+// START SERVER
+// =====================================================
 
 app.listen(PORT, () => {
   console.log(`Question server running on port ${PORT}`);
-  console.log("Primary question source: StarHub");
-  console.log("Fallback sources: MyQuest and ALOC");
+  console.log("Primary source: StarHub");
+  console.log("Secondary sources: MyQuest and ALOC");
+  console.log("Question format: Universal JSON");
 });
