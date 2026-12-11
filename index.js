@@ -1,4 +1,3 @@
-
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
@@ -841,7 +840,7 @@ function validateAIResult(result, options = []) {
 }
 
 // ======================================================
-// AI FALLBACK ENGINE
+// AI FALLBACK ENGINE — FIXED
 // ======================================================
 
 async function generateAIExplanation(input) {
@@ -857,34 +856,52 @@ async function generateAIExplanation(input) {
     }
   ];
 
-  let models = await getEligibleModels();
+  // Discover models from both providers.
+  let catalog = await getEligibleModels();
 
-  models = models.filter(model => !isCoolingDown(model));
+  let available = catalog.filter(
+    model => !isCoolingDown(model)
+  );
 
-  if (!models.length) {
+  // Refresh the catalogue if every discovered model is cooling down.
+  if (!available.length) {
     await getEligibleModels(true);
 
-    models = modelCatalog.models.filter(
+    catalog = modelCatalog.models;
+
+    available = catalog.filter(
       model => !isCoolingDown(model)
     );
   }
 
-  if (!models.length) {
+  // Keep provider pools separate.
+  const xKiroModels = available.filter(
+    model => model.provider === "xKiro"
+  );
+
+  const groqModels = available.filter(
+    model => model.provider === "Groq"
+  );
+
+  if (!xKiroModels.length && !groqModels.length) {
     throw new Error(
-      "No eligible free AI models are currently available."
+      "No eligible free AI models are currently available. Check provider keys, model catalogues, and rate limits."
     );
   }
 
-  const attempts = Math.min(
-    models.length,
-    CONFIG.maxAttempts
-  );
+  // IMPORTANT:
+  // The attempt limit applies independently to each provider.
+  // xKiro gets its own attempts first.
+  // Groq gets its own attempts afterwards.
+  // A large xKiro catalogue can no longer block Groq fallback.
+  const attemptQueue = [
+    ...xKiroModels.slice(0, CONFIG.maxAttempts),
+    ...groqModels.slice(0, CONFIG.maxAttempts)
+  ];
 
   const errors = [];
 
-  for (let index = 0; index < attempts; index++) {
-    const model = models[index];
-
+  for (const model of attemptQueue) {
     try {
       console.log(
         `[AI] Trying ${model.provider}: ${model.id}`
@@ -915,7 +932,7 @@ async function generateAIExplanation(input) {
       };
     } catch (error) {
       console.error(
-        `[AI] ${model.provider}/${model.id}:`,
+        `[AI] ${model.provider}/${model.id} failed:`,
         error.message
       );
 
@@ -924,13 +941,14 @@ async function generateAIExplanation(input) {
       errors.push({
         provider: model.provider,
         model: model.id,
+        status: error.status || null,
         error: error.message
       });
     }
   }
 
   throw new Error(
-    `All eligible AI models failed: ${JSON.stringify(errors)}`
+    `All eligible xKiro and Groq models failed: ${JSON.stringify(errors)}`
   );
 }
 
