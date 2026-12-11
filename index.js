@@ -1,3 +1,4 @@
+
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
@@ -6,25 +7,27 @@ import crypto from "node:crypto";
 dotenv.config();
 
 const app = express();
+
 app.use(cors());
 app.use(express.json({ limit: "5mb" }));
-
-const PORT = process.env.PORT || 3000;
 
 // ======================================================
 // CONFIGURATION
 // ======================================================
 
 const CONFIG = {
+  port: Number(process.env.PORT || 3000),
+
   starHubUrl: process.env.STARHUB_DATA_URL,
   myQuestUrl: process.env.MYQUEST_BASE_URL || "https://myquest.com.ng/api",
   alocUrl: process.env.ALOC_BASE_URL || "https://aloc.com.ng/api",
+  alocKey: process.env.ALOC_API_KEY || "",
 
-  xKiroKey: process.env.XKIRO_API_KEY,
-  xKiroUrl: process.env.XKIRO_BASE_URL || "https://api.xkiro.com/v1",
+  xKiroKey: process.env.XKIRO_API_KEY || "",
+  xKiroUrl: (process.env.XKIRO_BASE_URL || "https://api.xkiro.com/v1").replace(/\/$/, ""),
 
-  groqKey: process.env.GROQ_API_KEY,
-  groqUrl: process.env.GROQ_BASE_URL || "https://api.groq.com/openai/v1",
+  groqKey: process.env.GROQ_API_KEY || "",
+  groqUrl: (process.env.GROQ_BASE_URL || "https://api.groq.com/openai/v1").replace(/\/$/, ""),
 
   groqFreeConfirmed:
     String(process.env.GROQ_FREE_TIER_CONFIRMED).toLowerCase() === "true",
@@ -40,10 +43,12 @@ const CONFIG = {
 };
 
 // ======================================================
-// GENERAL UTILITIES
+// UTILITIES
 // ======================================================
 
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+function hash(value) {
+  return crypto.createHash("sha256").update(value).digest("hex");
+}
 
 function safeJson(value, fallback = {}) {
   if (typeof value !== "string") return value ?? fallback;
@@ -55,10 +60,6 @@ function safeJson(value, fallback = {}) {
   }
 }
 
-function hash(value) {
-  return crypto.createHash("sha256").update(value).digest("hex");
-}
-
 function normalizeText(value) {
   return String(value ?? "").trim();
 }
@@ -67,14 +68,10 @@ function normalizeSubject(value) {
   return normalizeText(value).toLowerCase();
 }
 
-function unique(values) {
-  return [...new Set(values.filter(Boolean))];
-}
-
 function extractArray(data) {
   if (Array.isArray(data)) return data;
 
-  const possible = [
+  const candidates = [
     data?.questions,
     data?.data,
     data?.results,
@@ -84,7 +81,23 @@ function extractArray(data) {
     data?.data?.results
   ];
 
-  return possible.find(Array.isArray) || [];
+  return candidates.find(Array.isArray) || [];
+}
+
+function buildQuery(params = {}) {
+  const query = new URLSearchParams();
+
+  for (const [key, value] of Object.entries(params)) {
+    if (
+      value !== undefined &&
+      value !== null &&
+      value !== ""
+    ) {
+      query.set(key, String(value));
+    }
+  }
+
+  return query.toString();
 }
 
 async function fetchJSON(url, options = {}, timeout = 20000) {
@@ -101,18 +114,19 @@ async function fetchJSON(url, options = {}, timeout = 20000) {
       }
     });
 
-    const text = await response.text();
-    const data = safeJson(text, { raw: text });
+    const responseText = await response.text();
+    const data = safeJson(responseText, { raw: responseText });
 
     if (!response.ok) {
       const error = new Error(
         data?.message ||
         data?.error ||
-        `Request failed with HTTP ${response.status}`
+        `HTTP ${response.status}`
       );
 
       error.status = response.status;
       error.retryAfter = response.headers.get("retry-after");
+
       throw error;
     }
 
@@ -137,8 +151,16 @@ function normalizeOptions(options) {
       }
 
       return {
-        label: option.label || option.key || String.fromCharCode(65 + index),
-        text: option.text || option.value || option.option || ""
+        label:
+          option.label ||
+          option.key ||
+          String.fromCharCode(65 + index),
+
+        text:
+          option.text ||
+          option.value ||
+          option.option ||
+          ""
       };
     });
   }
@@ -164,11 +186,11 @@ function normalizeAnswer(answer, options = []) {
 
   if (letter) return letter[0].toUpperCase();
 
-  const match = options.find(option =>
-    option.text.toLowerCase() === value.toLowerCase()
+  const matchingOption = options.find(option =>
+    String(option.text).toLowerCase() === value.toLowerCase()
   );
 
-  return match?.label || value;
+  return matchingOption?.label || value;
 }
 
 function normalizeQuestion(question, index = 0, source = "unknown") {
@@ -192,7 +214,11 @@ function normalizeQuestion(question, index = 0, source = "unknown") {
     question.questionId ||
     question.question_id ||
     hash(JSON.stringify({
-      question: question.question || question.text || question.questionText,
+      question:
+        question.question ||
+        question.text ||
+        question.questionText ||
+        "",
       index,
       source
     })).slice(0, 20);
@@ -263,7 +289,7 @@ function normalizeQuestion(question, index = 0, source = "unknown") {
 }
 
 // ======================================================
-// DATA PROVIDERS
+// DATA CACHE
 // ======================================================
 
 const dataCache = new Map();
@@ -286,24 +312,15 @@ function setCachedData(key, value) {
   });
 }
 
-function buildQuery(params) {
-  const query = new URLSearchParams();
+// ======================================================
+// QUESTION PROVIDERS
+// ======================================================
 
-  for (const [key, value] of Object.entries(params)) {
-    if (value !== undefined && value !== null && value !== "") {
-      query.set(key, String(value));
-    }
-  }
-
-  return query.toString();
-}
-
-async function loadStarHub(params = {}) {
+async function loadStarHub() {
   if (!CONFIG.starHubUrl) return [];
 
   try {
     const data = await fetchJSON(CONFIG.starHubUrl);
-
     let questions = extractArray(data);
 
     if (!questions.length && data && typeof data === "object") {
@@ -322,7 +339,10 @@ async function loadStarHub(params = {}) {
 async function loadMyQuest(params = {}) {
   try {
     const query = buildQuery(params);
-    const url = `${CONFIG.myQuestUrl}/questions${query ? `?${query}` : ""}`;
+
+    const url =
+      `${CONFIG.myQuestUrl}/questions` +
+      (query ? `?${query}` : "");
 
     const data = await fetchJSON(url);
 
@@ -339,7 +359,9 @@ async function loadAloc(params = {}) {
   try {
     const query = buildQuery(params);
 
-    const url = `${CONFIG.alocUrl}/questions${query ? `?${query}` : ""}`;
+    const url =
+      `${CONFIG.alocUrl}/questions` +
+      (query ? `?${query}` : "");
 
     const headers = CONFIG.alocKey
       ? { Authorization: `Bearer ${CONFIG.alocKey}` }
@@ -356,30 +378,43 @@ async function loadAloc(params = {}) {
   }
 }
 
-function filterQuestions(questions, params) {
+// ======================================================
+// QUESTION FILTERING
+// ======================================================
+
+function filterQuestions(questions, params = {}) {
   return questions.filter(question => {
     if (
       params.subject &&
-      normalizeSubject(question.subject) !== normalizeSubject(params.subject)
-    ) return false;
+      normalizeSubject(question.subject) !==
+      normalizeSubject(params.subject)
+    ) {
+      return false;
+    }
 
     if (
       params.year &&
       String(question.year) !== String(params.year)
-    ) return false;
+    ) {
+      return false;
+    }
 
     if (
       params.topic &&
       !normalizeText(question.topic)
         .toLowerCase()
         .includes(normalizeText(params.topic).toLowerCase())
-    ) return false;
+    ) {
+      return false;
+    }
 
     if (
       params.exam &&
       normalizeText(question.exam).toLowerCase() !==
       normalizeText(params.exam).toLowerCase()
-    ) return false;
+    ) {
+      return false;
+    }
 
     return true;
   });
@@ -396,10 +431,13 @@ async function getQuestions(params = {}) {
   const normalizedParams = {
     ...params,
     exam,
-    limit: Math.min(Number(params.limit || 50), 100)
+    limit: Math.min(
+      Math.max(Number(params.limit || 50), 1),
+      100
+    )
   };
 
-  let questions = await loadStarHub(normalizedParams);
+  let questions = await loadStarHub();
 
   questions = filterQuestions(questions, normalizedParams);
 
@@ -440,7 +478,7 @@ async function getQuestions(params = {}) {
 }
 
 // ======================================================
-// AI PROVIDER MODEL DISCOVERY
+// AI MODEL DISCOVERY
 // ======================================================
 
 let modelCatalog = {
@@ -461,13 +499,11 @@ function isZeroPrice(value) {
 function isFreeXKiroModel(model) {
   const pricing = model.pricing || {};
 
-  const accessTier = String(model.access_tier || "").toLowerCase();
+  const accessTier =
+    String(model.access_tier || "").toLowerCase();
 
-  const modality = String(
-    model.modality ||
-    model.type ||
-    ""
-  ).toLowerCase();
+  const modality =
+    String(model.modality || model.type || "").toLowerCase();
 
   if (accessTier !== "free") return false;
 
@@ -478,7 +514,9 @@ function isFreeXKiroModel(model) {
     modality.includes("image") ||
     modality.includes("audio") ||
     modality.includes("tts")
-  ) return false;
+  ) {
+    return false;
+  }
 
   return Boolean(model.id);
 }
@@ -508,11 +546,10 @@ async function discoverXKiroModels() {
         id: model.id,
         provider: "xKiro",
         accessTier: model.access_tier,
-        contextLength: model.context_length || null,
-        priority: 1
+        contextLength: model.context_length || null
       }));
   } catch (error) {
-    console.error("[xKiro model discovery]", error.message);
+    console.error("[xKiro discovery]", error.message);
     return [];
   }
 }
@@ -532,13 +569,17 @@ async function discoverGroqModels() {
       }
     );
 
-    const models = Array.isArray(data.data) ? data.data : [];
+    const models = Array.isArray(data.data)
+      ? data.data
+      : [];
 
     return models
       .filter(model => {
         const id = String(model.id || "").toLowerCase();
 
-        if (!model.id || model.active === false) return false;
+        if (!model.id || model.active === false) {
+          return false;
+        }
 
         if (
           id.includes("whisper") ||
@@ -546,7 +587,9 @@ async function discoverGroqModels() {
           id.includes("embed") ||
           id.includes("speech") ||
           id.includes("audio")
-        ) return false;
+        ) {
+          return false;
+        }
 
         return true;
       })
@@ -554,11 +597,10 @@ async function discoverGroqModels() {
         id: model.id,
         provider: "Groq",
         accessTier: "account-free-tier",
-        contextLength: model.context_window || null,
-        priority: 2
+        contextLength: model.context_window || null
       }));
   } catch (error) {
-    console.error("[Groq model discovery]", error.message);
+    console.error("[Groq discovery]", error.message);
     return [];
   }
 }
@@ -574,52 +616,33 @@ async function getEligibleModels(forceRefresh = false) {
   const xKiroModels = await discoverXKiroModels();
   const groqModels = await discoverGroqModels();
 
-  const models = [
-    ...xKiroModels,
-    ...groqModels
-  ];
-
   modelCatalog = {
-    models,
+    models: [
+      ...xKiroModels,
+      ...groqModels
+    ],
     expiresAt: Date.now() + CONFIG.catalogTTL
   };
 
-  return models;
+  return modelCatalog.models;
 }
 
 // ======================================================
-// AI REQUEST HANDLING
+// MODEL COOLDOWNS
 // ======================================================
-
-function getProviderConfig(provider) {
-  if (provider === "xKiro") {
-    return {
-      url: CONFIG.xKiroUrl,
-      key: CONFIG.xKiroKey
-    };
-  }
-
-  if (provider === "Groq") {
-    return {
-      url: CONFIG.groqUrl,
-      key: CONFIG.groqKey
-    };
-  }
-
-  throw new Error("Unknown AI provider");
-}
 
 function getCooldownKey(model) {
   return `${model.provider}:${model.id}`;
 }
 
 function isCoolingDown(model) {
-  const expiry = modelCooldowns.get(getCooldownKey(model));
+  const key = getCooldownKey(model);
+  const expiry = modelCooldowns.get(key);
 
   if (!expiry) return false;
 
   if (Date.now() >= expiry) {
-    modelCooldowns.delete(getCooldownKey(model));
+    modelCooldowns.delete(key);
     return false;
   }
 
@@ -645,6 +668,28 @@ function setModelCooldown(model, error) {
     getCooldownKey(model),
     Date.now() + duration
   );
+}
+
+// ======================================================
+// AI PROVIDER REQUESTS
+// ======================================================
+
+function getProviderConfig(provider) {
+  if (provider === "xKiro") {
+    return {
+      url: CONFIG.xKiroUrl,
+      key: CONFIG.xKiroKey
+    };
+  }
+
+  if (provider === "Groq") {
+    return {
+      url: CONFIG.groqUrl,
+      key: CONFIG.groqKey
+    };
+  }
+
+  throw new Error("Unknown AI provider");
 }
 
 async function callModel(model, messages) {
@@ -676,17 +721,17 @@ async function callModel(model, messages) {
 }
 
 // ======================================================
-// QUESTION EXPLANATION PROMPT
+// QUESTION EXPLANATION
 // ======================================================
 
 function buildExplanationPrompt(input) {
   return `
-You are an independent JAMB examination question solver.
+You are an independent examination question solver.
 
-Solve the question yourself. Do not blindly trust any answer supplied
-by a database or previous source.
+Solve the question independently. Never blindly trust a database
+answer or a previously supplied answer.
 
-Use the comprehension passage when one is supplied.
+Use the passage when one is supplied.
 
 QUESTION:
 ${input.question}
@@ -705,31 +750,31 @@ ${input.subject || "Not specified"}
 
 TASK:
 1. Independently determine the most accurate answer.
-2. Explain why that answer is correct.
-3. Explain why each other option is incorrect.
-4. Do not invent facts that are not supported.
-5. If the question is ambiguous or incomplete, say so.
-6. If the passage is necessary, base the answer on the passage.
+2. Explain why the correct answer is correct.
+3. Explain why every other option is incorrect.
+4. Do not invent unsupported facts.
+5. If the question is ambiguous, state the uncertainty.
+6. If a passage is supplied, use it where relevant.
 7. Do not simply repeat a database answer.
 8. Return valid JSON only.
 
-OUTPUT FORMAT:
+OUTPUT:
 {
   "answer": "A",
-  "explanation": "Clear explanation of the correct answer.",
+  "explanation": "Clear explanation.",
   "optionExplanations": {
-    "A": "Explanation of option A.",
-    "B": "Explanation of option B.",
-    "C": "Explanation of option C.",
-    "D": "Explanation of option D."
+    "A": "Explanation of A.",
+    "B": "Explanation of B.",
+    "C": "Explanation of C.",
+    "D": "Explanation of D."
   },
   "confidence": 0.95,
   "reviewReason": null
 }
 
-The answer must be the option letter where possible.
+Use the actual option labels supplied.
 Confidence must be between 0 and 1.
-If uncertain, lower confidence and explain why in reviewReason.
+If uncertain, lower confidence and explain why.
 `;
 }
 
@@ -772,7 +817,7 @@ function validateAIResult(result, options = []) {
   const normalizedAnswer = String(answer || "").toUpperCase();
 
   const answerValid =
-    !validLabels.length ||
+    validLabels.length === 0 ||
     validLabels.includes(normalizedAnswer);
 
   return {
@@ -796,38 +841,7 @@ function validateAIResult(result, options = []) {
 }
 
 // ======================================================
-// AI EXPLANATION CACHE
-// ======================================================
-
-const aiCache = new Map();
-const pendingAIRequests = new Map();
-
-function getAICache(key) {
-  const item = aiCache.get(key);
-
-  if (!item || Date.now() > item.expiresAt) {
-    aiCache.delete(key);
-    return null;
-  }
-
-  return item.value;
-}
-
-function setAICache(key, value) {
-  if (aiCache.size >= CONFIG.cacheMax) {
-    const oldestKey = aiCache.keys().next().value;
-
-    if (oldestKey) aiCache.delete(oldestKey);
-  }
-
-  aiCache.set(key, {
-    value,
-    expiresAt: Date.now() + CONFIG.cacheTTL
-  });
-}
-
-// ======================================================
-// AI MODEL FALLBACK
+// AI FALLBACK ENGINE
 // ======================================================
 
 async function generateAIExplanation(input) {
@@ -890,7 +904,7 @@ async function generateAIExplanation(input) {
       }
 
       console.log(
-        `[AI] Successful response from ${model.provider}: ${model.id}`
+        `[AI] Successful response: ${model.provider}/${model.id}`
       );
 
       return {
@@ -921,6 +935,39 @@ async function generateAIExplanation(input) {
 }
 
 // ======================================================
+// AI EXPLANATION CACHE AND REQUEST DEDUPLICATION
+// ======================================================
+
+const aiCache = new Map();
+const pendingAIRequests = new Map();
+
+function getAICache(key) {
+  const item = aiCache.get(key);
+
+  if (!item || Date.now() > item.expiresAt) {
+    aiCache.delete(key);
+    return null;
+  }
+
+  return item.value;
+}
+
+function setAICache(key, value) {
+  if (aiCache.size >= CONFIG.cacheMax) {
+    const oldestKey = aiCache.keys().next().value;
+
+    if (oldestKey) {
+      aiCache.delete(oldestKey);
+    }
+  }
+
+  aiCache.set(key, {
+    value,
+    expiresAt: Date.now() + CONFIG.cacheTTL
+  });
+}
+
+// ======================================================
 // AI EXPLANATION ENDPOINT
 // ======================================================
 
@@ -943,6 +990,7 @@ app.post("/api/ai/explain", async (req, res) => {
 
     if (
       options !== undefined &&
+      options !== null &&
       !Array.isArray(options) &&
       typeof options !== "object"
     ) {
@@ -1006,9 +1054,7 @@ app.post("/api/ai/explain", async (req, res) => {
 
     pendingAIRequests.set(cacheKey, task);
 
-    const result = await task;
-
-    return res.json(result);
+    return res.json(await task);
   } catch (error) {
     console.error("[AI explanation]", error);
 
@@ -1027,7 +1073,7 @@ app.get("/api/ai/status", async (req, res) => {
   try {
     const models = await getEligibleModels();
 
-    return res.json({
+    res.json({
       success: true,
 
       providers: {
@@ -1055,7 +1101,7 @@ app.get("/api/ai/status", async (req, res) => {
       }))
     });
   } catch (error) {
-    return res.status(500).json({
+    res.status(500).json({
       success: false,
       error: error.message
     });
@@ -1068,12 +1114,12 @@ app.get("/api/ai/status", async (req, res) => {
 
 app.get("/api/questions", async (req, res) => {
   try {
-    const result = await getQuestions({
-      ...req.query,
-      exam: "JAMB"
-    });
-
-    res.json(result);
+    res.json(
+      await getQuestions({
+        ...req.query,
+        exam: "JAMB"
+      })
+    );
   } catch (error) {
     console.error("[JAMB questions]", error);
 
@@ -1086,12 +1132,12 @@ app.get("/api/questions", async (req, res) => {
 
 app.get("/api/waec-questions", async (req, res) => {
   try {
-    const result = await getQuestions({
-      ...req.query,
-      exam: "WAEC"
-    });
-
-    res.json(result);
+    res.json(
+      await getQuestions({
+        ...req.query,
+        exam: "WAEC"
+      })
+    );
   } catch (error) {
     console.error("[WAEC questions]", error);
 
@@ -1104,12 +1150,12 @@ app.get("/api/waec-questions", async (req, res) => {
 
 app.get("/api/post-utme-questions", async (req, res) => {
   try {
-    const result = await getQuestions({
-      ...req.query,
-      exam: "POST-UTME"
-    });
-
-    res.json(result);
+    res.json(
+      await getQuestions({
+        ...req.query,
+        exam: "POST-UTME"
+      })
+    );
   } catch (error) {
     console.error("[Post-UTME questions]", error);
 
@@ -1121,7 +1167,7 @@ app.get("/api/post-utme-questions", async (req, res) => {
 });
 
 // ======================================================
-// EXAM METADATA
+// METADATA
 // ======================================================
 
 async function loadMetadata(endpoint) {
@@ -1152,48 +1198,55 @@ app.get("/api/subjects", async (req, res) => {
 });
 
 // ======================================================
-// PROVIDER INFORMATION
+// PROVIDERS
 // ======================================================
 
 app.get("/api/providers", async (req, res) => {
-  const models = await getEligibleModels();
+  try {
+    const models = await getEligibleModels();
 
-  res.json({
-    success: true,
+    res.json({
+      success: true,
 
-    questionSources: [
-      {
-        name: "StarHub",
-        configured: Boolean(CONFIG.starHubUrl)
-      },
-      {
-        name: "MyQuest",
-        configured: Boolean(CONFIG.myQuestUrl)
-      },
-      {
-        name: "ALOC",
-        configured: Boolean(CONFIG.alocUrl)
-      }
-    ],
+      questionSources: [
+        {
+          name: "StarHub",
+          configured: Boolean(CONFIG.starHubUrl)
+        },
+        {
+          name: "MyQuest",
+          configured: Boolean(CONFIG.myQuestUrl)
+        },
+        {
+          name: "ALOC",
+          configured: Boolean(CONFIG.alocUrl)
+        }
+      ],
 
-    aiProviders: [
-      {
-        name: "xKiro",
-        configured: Boolean(CONFIG.xKiroKey),
-        eligibleModels: models.filter(
-          model => model.provider === "xKiro"
-        ).length
-      },
-      {
-        name: "Groq",
-        configured: Boolean(CONFIG.groqKey),
-        freeTierConfirmed: CONFIG.groqFreeConfirmed,
-        eligibleModels: models.filter(
-          model => model.provider === "Groq"
-        ).length
-      }
-    ]
-  });
+      aiProviders: [
+        {
+          name: "xKiro",
+          configured: Boolean(CONFIG.xKiroKey),
+          eligibleModels: models.filter(
+            model => model.provider === "xKiro"
+          ).length
+        },
+        {
+          name: "Groq",
+          configured: Boolean(CONFIG.groqKey),
+          freeTierConfirmed: CONFIG.groqFreeConfirmed,
+          eligibleModels: models.filter(
+            model => model.provider === "Groq"
+          ).length
+        }
+      ]
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: error.message
+    });
+  }
 });
 
 // ======================================================
@@ -1213,6 +1266,7 @@ app.get("/", (req, res) => {
   res.json({
     success: true,
     message: "JAMB Questions API is running",
+
     endpoints: [
       "/health",
       "/api/questions",
@@ -1232,13 +1286,15 @@ app.get("/", (req, res) => {
 // SERVER START
 // ======================================================
 
-app.listen(PORT, () => {
+app.listen(CONFIG.port, () => {
   console.log("========================================");
   console.log("JAMB QUESTIONS SERVER");
   console.log("========================================");
-  console.log(`Port: ${PORT}`);
-  console.log("Question providers: StarHub, MyQuest, ALOC");
-  console.log("AI provider discovery: Automatic");
-  console.log("Hardcoded AI model IDs: None");
+  console.log(`Port: ${CONFIG.port}`);
+  console.log("Question sources: StarHub, MyQuest, ALOC");
+  console.log("AI discovery: Automatic");
+  console.log("xKiro: Primary");
+  console.log("Groq: Free-tier fallback enabled:", CONFIG.groqFreeConfirmed);
+  console.log("Hardcoded model IDs: None");
   console.log("========================================");
 });
