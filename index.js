@@ -36,6 +36,7 @@ const CONFIG = {
   cacheMax: Number(process.env.AI_CACHE_MAX_ENTRIES || 500),
   maxTokens: Number(process.env.AI_MAX_TOKENS || 1600),
   maxAttempts: Number(process.env.AI_MAX_MODEL_ATTEMPTS || 5),
+  aiReviewConfidenceThreshold: Number(process.env.AI_REVIEW_CONFIDENCE_THRESHOLD || 0.75),
 
   dataCacheTTL: Number(process.env.DATA_CACHE_MS || 600000)
 };
@@ -1562,10 +1563,85 @@ function setAICache(key, value) {
 }
 
 // ======================================================
+// AI REVIEW METADATA
+// ======================================================
+
+function normalizeReviewAnswer(answer, options = []) {
+  if (answer === undefined || answer === null || answer === "") return null;
+  const normalized = normalizeAnswer(answer, options);
+  if (normalized === null || normalized === undefined || normalized === "") return null;
+  return String(normalized).trim().toUpperCase();
+}
+
+function buildAIReviewState(request, options, aiOutput, failure = null) {
+  const databaseAnswer = normalizeReviewAnswer(request.databaseAnswer, options);
+  const candidateAnswer = normalizeReviewAnswer(request.candidateAnswer, options);
+  const aiAnswer = normalizeReviewAnswer(aiOutput?.answer, options);
+  const imageUrl =
+    normalizeImageUrl(request.imageUrl) ||
+    getQuestionImageUrl(request) ||
+    null;
+  const hasImage = Boolean(request.hasImage || imageUrl);
+  const confidence = Number(aiOutput?.confidence || 0);
+  const threshold = Number.isFinite(CONFIG.aiReviewConfidenceThreshold)
+    ? CONFIG.aiReviewConfidenceThreshold
+    : 0.75;
+
+  const reasons = [];
+
+  if (hasImage) reasons.push("image_requires_vision");
+  if (!aiAnswer) reasons.push(failure ? "ai_unavailable" : "ai_answer_unavailable");
+  if (aiAnswer && confidence < threshold) reasons.push("low_confidence");
+  if (aiOutput?.reviewReason) reasons.push("ai_flagged_review");
+  if (databaseAnswer && aiAnswer && databaseAnswer !== aiAnswer) {
+    reasons.push("answer_mismatch");
+  }
+
+  const needsReview = reasons.length > 0;
+  const reviewPayload = needsReview ? {
+    status: "pending",
+    createdAt: new Date().toISOString(),
+    reason: reasons[0],
+    reasons,
+    questionId: request.questionId || request.id || null,
+    question: normalizeText(request.question),
+    options,
+    passage: request.passage || "",
+    instruction: request.instruction || "",
+    subject: request.subject || "",
+    exam: request.exam || request.examType || null,
+    year: request.year || request.examYear || null,
+    source: request.source || null,
+    topic: request.topic || null,
+    questionNumber: request.questionNumber || null,
+    candidateAnswer,
+    aiAnswer,
+    databaseAnswer,
+    aiExplanation: aiOutput?.explanation || "",
+    optionExplanations: aiOutput?.optionExplanations || {},
+    confidence,
+    provider: aiOutput?.provider || null,
+    model: aiOutput?.model || null,
+    imageUrl,
+    hasImage,
+    error: failure ? String(failure.message || failure) : null
+  } : null;
+
+  return {
+    needsReview,
+    reviewStatus: needsReview ? "pending" : "not_required",
+    reviewReasons: reasons,
+    reviewPayload
+  };
+}
+
+// ======================================================
 // AI EXPLANATION ENDPOINT
 // ======================================================
 
 app.post("/api/ai/explain", async (req, res) => {
+  const request = req.body || {};
+
   try {
     const {
       question,
@@ -1573,7 +1649,7 @@ app.post("/api/ai/explain", async (req, res) => {
       passage,
       instruction,
       subject
-    } = req.body || {};
+    } = request;
 
     if (!question || typeof question !== "string") {
       return res.status(400).json({
@@ -1596,6 +1672,8 @@ app.post("/api/ai/explain", async (req, res) => {
 
     const normalizedOptions = normalizeOptions(options);
 
+    // Only question content is sent to the AI. Database and candidate
+    // answers are deliberately excluded to prevent answer-key leakage.
     const input = {
       question: question.trim(),
       options: normalizedOptions,
@@ -1605,56 +1683,65 @@ app.post("/api/ai/explain", async (req, res) => {
     };
 
     const cacheKey = hash(JSON.stringify(input));
+    let baseOutput = getAICache(cacheKey);
 
-    const cached = getAICache(cacheKey);
-
-    if (cached) {
-      return res.json({
-        ...cached,
-        cached: true
-      });
+    if (!baseOutput && pendingAIRequests.has(cacheKey)) {
+      baseOutput = await pendingAIRequests.get(cacheKey);
     }
 
-    if (pendingAIRequests.has(cacheKey)) {
-      const result = await pendingAIRequests.get(cacheKey);
+    if (!baseOutput) {
+      const task = generateAIExplanation(input)
+        .then(response => {
+          const output = {
+            success: true,
+            answer: response.result.answer,
+            explanation: response.result.explanation,
+            optionExplanations: response.result.optionExplanations,
+            confidence: response.result.confidence,
+            reviewReason: response.result.reviewReason,
+            provider: response.provider,
+            model: response.model
+          };
 
-      return res.json({
-        ...result,
-        sharedRequest: true
-      });
+          // Cache only the independent AI solution. Request-specific
+          // candidate/database answers and review metadata are never cached.
+          setAICache(cacheKey, output);
+          return output;
+        })
+        .finally(() => {
+          pendingAIRequests.delete(cacheKey);
+        });
+
+      pendingAIRequests.set(cacheKey, task);
+      baseOutput = await task;
     }
 
-    const task = generateAIExplanation(input)
-      .then(response => {
-        const output = {
-          success: true,
-          answer: response.result.answer,
-          explanation: response.result.explanation,
-          optionExplanations: response.result.optionExplanations,
-          confidence: response.result.confidence,
-          reviewReason: response.result.reviewReason,
-          provider: response.provider,
-          model: response.model
-        };
+    const reviewState = buildAIReviewState(
+      request,
+      normalizedOptions,
+      baseOutput
+    );
 
-        setAICache(cacheKey, output);
-
-        return output;
-      })
-      .finally(() => {
-        pendingAIRequests.delete(cacheKey);
-      });
-
-    pendingAIRequests.set(cacheKey, task);
-
-    return res.json(await task);
+    return res.json({
+      ...baseOutput,
+      ...reviewState
+    });
 
   } catch (error) {
     console.error("[AI explanation]", error);
 
+    const safeOptions = normalizeOptions(request.options);
+    const reviewState = buildAIReviewState(
+      request,
+      safeOptions,
+      null,
+      error
+    );
+
     return res.status(503).json({
       success: false,
-      error: error.message
+      error: error.message,
+      ...reviewState
     });
   }
 });

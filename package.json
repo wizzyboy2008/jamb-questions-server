@@ -1,10 +1,12 @@
 {
-  "name": "myquest-api-proxy",
+  "name": "jamb-questions-server-ai-working-copy",
   "version": "1.0.0",
+  "private": true,
   "type": "module",
   "scripts": {
     "start": "node index.js",
-    "dev": "node --watch index.js"
+    "dev": "node --watch index.js",
+    "check": "node --check index.js"
   },
   "dependencies": {
     "cors": "^2.8.5",
