@@ -182,80 +182,165 @@ function normalizeOptions(options) {
 }
 
 // ======================================================
-// IMAGE URL NORMALIZATION
+// IMAGE URL NORMALIZATION (EXTENDED)
 // ======================================================
 
-function normalizeImageUrl(value) {
-  if (!value) return null;
+function normalizeImageUrl(value, depth = 0) {
+  if (!value || depth > 6) return null;
+
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = normalizeImageUrl(item, depth + 1);
+      if (found) return found;
+    }
+    return null;
+  }
 
   if (typeof value === "object") {
-    value =
-      value.url ||
-      value.src ||
-      value.href ||
-      value.imageUrl ||
-      value.image_url ||
-      value.original ||
-      value.full ||
-      null;
+    const preferredKeys = [
+      "url", "src", "href", "uri", "link", "path",
+      "imageUrl", "image_url", "imageURL",
+      "questionImage", "question_image",
+      "original", "originalUrl", "original_url",
+      "full", "fullUrl", "full_url", "large",
+      "secure_url", "downloadUrl", "download_url"
+    ];
+
+    for (const key of preferredKeys) {
+      if (value[key] !== undefined) {
+        const found = normalizeImageUrl(value[key], depth + 1);
+        if (found) return found;
+      }
+    }
+
+    for (const [key, nested] of Object.entries(value)) {
+      if (/image|img|diagram|figure|illustration|picture|photo|media|attachment/i.test(key)) {
+        const found = normalizeImageUrl(nested, depth + 1);
+        if (found) return found;
+      }
+    }
+
+    return null;
   }
 
   if (typeof value !== "string") return null;
 
   const candidate = value.trim();
-
   if (!candidate) return null;
 
   try {
     const parsed = new URL(candidate);
-
-    if (
-      parsed.protocol !== "http:" &&
-      parsed.protocol !== "https:"
-    ) {
-      return null;
-    }
-
-    return candidate;
+    return parsed.protocol === "http:" || parsed.protocol === "https:"
+      ? candidate
+      : null;
   } catch {
     return null;
   }
 }
 
 function getQuestionImageUrl(question = {}) {
-  const metadata = question.metadata || {};
+  const seen = new WeakSet();
 
-  const candidates = [
-    question.imageUrl,
-    question.image_url,
-    question.imageURL,
-    question.questionImage,
-    question.question_image,
-    question.question_image_url,
-    question.image,
-    question.diagramUrl,
-    question.diagram_url,
-    question.diagram,
-    question.figureUrl,
-    question.figure_url,
-    question.figure,
-    metadata.imageUrl,
-    metadata.image_url,
-    metadata.questionImage,
-    metadata.question_image,
-    metadata.diagramUrl,
-    metadata.diagram_url,
-    metadata.image,
-    metadata.figure
+  function walk(value, depth = 0) {
+    if (!value || typeof value !== "object" || depth > 7 || seen.has(value)) {
+      return null;
+    }
+
+    seen.add(value);
+
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        const found = walk(item, depth + 1);
+        if (found) return found;
+      }
+      return null;
+    }
+
+    const entries = Object.entries(value);
+
+    // First inspect fields explicitly named for images/diagrams.
+    for (const [key, nested] of entries) {
+      if (/image|img|diagram|figure|illustration|picture|photo|media|attachment/i.test(key)) {
+        const found = normalizeImageUrl(nested);
+        if (found) return found;
+
+        const deeper = walk(nested, depth + 1);
+        if (deeper) return deeper;
+      }
+    }
+
+    // Then inspect common containers that may hold image fields.
+    for (const [key, nested] of entries) {
+      if (/metadata|meta|assets|content|question|data|payload|body|details|resource/i.test(key)) {
+        const found = walk(nested, depth + 1);
+        if (found) return found;
+      }
+    }
+
+    return null;
+  }
+
+  const direct = walk(question);
+  if (direct) return direct;
+
+  // Some question banks embed diagrams directly in HTML or Markdown text.
+  const textFields = [
+    question.question,
+    question.questionText,
+    question.text,
+    question.body,
+    question.content,
+    question.description
   ];
 
-  for (const candidate of candidates) {
-    const url = normalizeImageUrl(candidate);
+  for (const field of textFields) {
+    if (typeof field !== "string") continue;
 
-    if (url) return url;
+    const htmlMatch = field.match(/<img\b[^>]*?src\s*=\s*["']([^"']+)["']/i);
+    if (htmlMatch) {
+      const url = normalizeImageUrl(htmlMatch[1]);
+      if (url) return url;
+    }
+
+    const markdownMatch = field.match(/!\[[^\]]*\]\((https?:\/\/[^)]+)\)/i);
+    if (markdownMatch) {
+      const url = normalizeImageUrl(markdownMatch[1]);
+      if (url) return url;
+    }
   }
 
   return null;
+}
+
+function getQuestionSubject(question = {}) {
+  const metadata = question.metadata || question.meta || {};
+
+  return (
+    question.subject ??
+    question.subjectName ??
+    question.subject_name ??
+    question.subjectSlug ??
+    question.subject_slug ??
+    question.subjectCode ??
+    question.subject_code ??
+    question.course ??
+    question.courseName ??
+    question.course_name ??
+    metadata.subject ??
+    metadata.subjectName ??
+    metadata.subject_name ??
+    ""
+  );
+}
+
+function isBiologySubject(value) {
+  const subject = normalizeSubject(value).replace(/-/g, "");
+
+  return (
+    subject === "biology" ||
+    subject === "biologicalscience" ||
+    subject.startsWith("biology")
+  );
 }
 
 // ======================================================
@@ -286,7 +371,7 @@ function normalizeAnswer(answer, options = []) {
 // ======================================================
 
 function normalizeQuestion(question, index = 0, source = "unknown") {
-  const metadata = question.metadata || {};
+  const metadata = question.metadata || question.meta || {};
 
   const options = normalizeOptions(
     question.options ||
@@ -343,10 +428,12 @@ function normalizeQuestion(question, index = 0, source = "unknown") {
     question.question_id ||
     hash(JSON.stringify({
       question: question.question || question.text || "",
-      year: question.year,
+      year: question.year ?? question.examYear ?? question.exam_year,
       index,
       source
     })).slice(0, 20);
+
+  const normalizedSubject = getQuestionSubject(question);
 
   return {
     ...question,
@@ -368,10 +455,7 @@ function normalizeQuestion(question, index = 0, source = "unknown") {
       question.solution ||
       "",
 
-    subject:
-      question.subject ||
-      question.subjectName ||
-      "",
+    subject: normalizedSubject,
 
     exam:
       question.exam ||
@@ -381,6 +465,9 @@ function normalizeQuestion(question, index = 0, source = "unknown") {
     year:
       question.year ??
       question.examYear ??
+      question.exam_year ??
+      question.yearOfExam ??
+      question.year_of_exam ??
       null,
 
     topic,
@@ -483,6 +570,16 @@ async function loadStarHub() {
     console.log(
       "[StarHub] Questions with images:",
       normalized.filter(question => question.imageUrl).length
+    );
+
+    const biologyQuestions = normalized.filter(question =>
+      isBiologySubject(question.subject)
+    );
+
+    console.log("[StarHub] Biology:", biologyQuestions.length);
+    console.log(
+      "[StarHub] Biology questions with images:",
+      biologyQuestions.filter(question => question.imageUrl).length
     );
 
     return normalized;
@@ -594,7 +691,6 @@ function filterQuestions(questions, params = {}) {
       }
     }
 
-    // Filter questions that have a valid image URL.
     if (params.hasImage !== undefined) {
       const required =
         String(params.hasImage).toLowerCase() === "true";
@@ -604,7 +700,6 @@ function filterQuestions(questions, params = {}) {
       }
     }
 
-    // Allow a caller to request a specific question provider.
     if (params.source) {
       if (
         normalizeText(question.source).toLowerCase() !==
@@ -643,7 +738,6 @@ async function getQuestions(params = {}) {
 
   questions = filterQuestions(questions, normalizedParams);
 
-  // When a source is explicitly requested, do not mix providers.
   if (
     !normalizedParams.source &&
     questions.length < normalizedParams.limit
@@ -829,12 +923,17 @@ app.get("/api/passages/diagnostics", async (req, res) => {
 });
 
 // ======================================================
-// IMAGE QUESTION DIAGNOSTICS
+// IMAGE QUESTION DIAGNOSTICS (RAW + NORMALIZED STARHUB)
 // ======================================================
 
 app.get("/api/images/diagnostics", async (req, res) => {
   try {
     const questions = await loadStarHub();
+
+    const biology = questions.filter(question =>
+      isBiologySubject(question.subject) &&
+      String(question.exam || "JAMB").toLowerCase() === "jamb"
+    );
 
     const nonEnglish = questions.filter(question =>
       normalizeSubject(question.subject) !== "english-language" &&
@@ -848,28 +947,83 @@ app.get("/api/images/diagnostics", async (req, res) => {
       const subject = normalizeSubject(question.subject) || "unknown";
       const year = String(question.year ?? "unknown");
 
-      bySubject[subject] ||= {
-        total: 0,
-        withImage: 0
-      };
-
+      bySubject[subject] ||= { total: 0, withImage: 0 };
       bySubject[subject].total++;
 
-      if (question.imageUrl) {
-        bySubject[subject].withImage++;
-      }
+      if (question.imageUrl) bySubject[subject].withImage++;
 
       bySubjectAndYear[subject] ||= {};
-
-      bySubjectAndYear[subject][year] ||= {
-        total: 0,
-        withImage: 0
-      };
-
+      bySubjectAndYear[subject][year] ||= { total: 0, withImage: 0 };
       bySubjectAndYear[subject][year].total++;
 
-      if (question.imageUrl) {
-        bySubjectAndYear[subject][year].withImage++;
+      if (question.imageUrl) bySubjectAndYear[subject][year].withImage++;
+    }
+
+    let rawBiologyCount = 0;
+    let rawBiologyWithImage = 0;
+    const imageFieldPaths = {};
+    const rawSubjectLabels = {};
+    const rawFieldNames = new Set();
+    let rawInspectionError = null;
+
+    if (CONFIG.starHubUrl) {
+      try {
+        const rawPayload = await fetchJSON(CONFIG.starHubUrl);
+        const rawRows = extractArray(rawPayload);
+        const rawBiology = rawRows.filter(row =>
+          isBiologySubject(getQuestionSubject(row))
+        );
+
+        rawBiologyCount = rawBiology.length;
+
+        function scanImageFields(value, path = "", depth = 0, seen = new WeakSet()) {
+          if (!value || typeof value !== "object" || depth > 7 || seen.has(value)) {
+            return false;
+          }
+
+          seen.add(value);
+          let foundAny = false;
+
+          if (Array.isArray(value)) {
+            value.forEach((item, index) => {
+              if (scanImageFields(item, `${path}[${index}]`, depth + 1, seen)) {
+                foundAny = true;
+              }
+            });
+            return foundAny;
+          }
+
+          for (const [key, nested] of Object.entries(value)) {
+            const nextPath = path ? `${path}.${key}` : key;
+
+            if (/image|img|diagram|figure|illustration|picture|photo|media|attachment/i.test(key)) {
+              if (normalizeImageUrl(nested)) {
+                imageFieldPaths[nextPath] = (imageFieldPaths[nextPath] || 0) + 1;
+                foundAny = true;
+              } else if (scanImageFields(nested, nextPath, depth + 1, seen)) {
+                foundAny = true;
+              }
+            } else if (/metadata|meta|assets|content|question|data|payload|body|details|resource/i.test(key)) {
+              if (scanImageFields(nested, nextPath, depth + 1, seen)) {
+                foundAny = true;
+              }
+            }
+          }
+
+          return foundAny;
+        }
+
+        for (const row of rawBiology) {
+          const label = String(getQuestionSubject(row) || "unknown");
+          rawSubjectLabels[label] = (rawSubjectLabels[label] || 0) + 1;
+
+          Object.keys(row || {}).forEach(key => rawFieldNames.add(key));
+
+          if (scanImageFields(row)) rawBiologyWithImage++;
+        }
+      } catch (rawError) {
+        rawInspectionError = rawError.message;
+        console.error("[Raw Biology diagnostics]", rawError.message);
       }
     }
 
@@ -880,7 +1034,19 @@ app.get("/api/images/diagnostics", async (req, res) => {
       totals: {
         nonEnglishQuestions: nonEnglish.length,
         nonEnglishImageQuestions:
-          nonEnglish.filter(question => question.imageUrl).length
+          nonEnglish.filter(question => question.imageUrl).length,
+        biologyQuestions: biology.length,
+        biologyWithImage:
+          biology.filter(question => question.imageUrl).length
+      },
+
+      biologyRaw: {
+        records: rawBiologyCount,
+        recordsWithImageFields: rawBiologyWithImage,
+        subjectLabels: rawSubjectLabels,
+        topLevelFields: [...rawFieldNames].slice(0, 100),
+        imageFieldPaths,
+        inspectionError: rawInspectionError
       },
 
       bySubject,
@@ -1729,7 +1895,7 @@ app.listen(CONFIG.port, () => {
   console.log("Comprehension filtering: Enabled");
   console.log("Cloze-test filtering: Enabled");
   console.log("Passage grouping: Enabled");
-  console.log("Image URL normalization: Enabled");
+  console.log("Image URL normalization: Extended");
   console.log("Image-only/source filtering: Enabled");
   console.log("AI discovery: Automatic");
   console.log("xKiro: Primary");
