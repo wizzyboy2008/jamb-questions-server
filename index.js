@@ -1,4 +1,3 @@
-
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
@@ -145,7 +144,6 @@ async function fetchJSON(url, options = {}, timeout = 20000) {
 
 // ======================================================
 // QUESTION NORMALIZATION
-// IMPORTANT: PRESERVE STARHUB PASSAGE METADATA
 // ======================================================
 
 function normalizeOptions(options) {
@@ -183,6 +181,87 @@ function normalizeOptions(options) {
   return [];
 }
 
+// ======================================================
+// IMAGE URL NORMALIZATION
+// ======================================================
+
+function normalizeImageUrl(value) {
+  if (!value) return null;
+
+  if (typeof value === "object") {
+    value =
+      value.url ||
+      value.src ||
+      value.href ||
+      value.imageUrl ||
+      value.image_url ||
+      value.original ||
+      value.full ||
+      null;
+  }
+
+  if (typeof value !== "string") return null;
+
+  const candidate = value.trim();
+
+  if (!candidate) return null;
+
+  try {
+    const parsed = new URL(candidate);
+
+    if (
+      parsed.protocol !== "http:" &&
+      parsed.protocol !== "https:"
+    ) {
+      return null;
+    }
+
+    return candidate;
+  } catch {
+    return null;
+  }
+}
+
+function getQuestionImageUrl(question = {}) {
+  const metadata = question.metadata || {};
+
+  const candidates = [
+    question.imageUrl,
+    question.image_url,
+    question.imageURL,
+    question.questionImage,
+    question.question_image,
+    question.question_image_url,
+    question.image,
+    question.diagramUrl,
+    question.diagram_url,
+    question.diagram,
+    question.figureUrl,
+    question.figure_url,
+    question.figure,
+    metadata.imageUrl,
+    metadata.image_url,
+    metadata.questionImage,
+    metadata.question_image,
+    metadata.diagramUrl,
+    metadata.diagram_url,
+    metadata.image,
+    metadata.figure
+  ];
+
+  for (const candidate of candidates) {
+    const url = normalizeImageUrl(candidate);
+
+    if (url) return url;
+  }
+
+  return null;
+}
+
+// ======================================================
+// ANSWER NORMALIZATION
+// ======================================================
+
 function normalizeAnswer(answer, options = []) {
   if (answer === undefined || answer === null) return null;
 
@@ -200,6 +279,11 @@ function normalizeAnswer(answer, options = []) {
 
   return matchingOption?.label || value;
 }
+
+// ======================================================
+// QUESTION NORMALIZATION
+// PRESERVES PASSAGES AND IMAGE INFORMATION
+// ======================================================
 
 function normalizeQuestion(question, index = 0, source = "unknown") {
   const metadata = question.metadata || {};
@@ -231,7 +315,6 @@ function normalizeQuestion(question, index = 0, source = "unknown") {
     metadata.subtopic ||
     "";
 
-  // StarHub stores passage content in section for some records.
   const section = question.section || "";
 
   const passageFlag =
@@ -300,7 +383,6 @@ function normalizeQuestion(question, index = 0, source = "unknown") {
       question.examYear ??
       null,
 
-    // Preserve classification information.
     topic,
     subtopic,
 
@@ -310,7 +392,6 @@ function normalizeQuestion(question, index = 0, source = "unknown") {
       subtopic
     },
 
-    // Passage information required by exam.php.
     section,
     hasPassage: Boolean(passageFlag),
     passage,
@@ -320,11 +401,7 @@ function normalizeQuestion(question, index = 0, source = "unknown") {
       question.sectionInstruction ||
       null,
 
-    imageUrl:
-      question.imageUrl ||
-      question.image ||
-      question.diagram ||
-      null,
+    imageUrl: getQuestionImageUrl(question),
 
     tags: Array.isArray(question.tags)
       ? question.tags
@@ -403,6 +480,10 @@ async function loadStarHub() {
     console.log("[StarHub] Passage questions:", passages.length);
     console.log("[StarHub] Comprehension:", comprehension.length);
     console.log("[StarHub] Cloze:", cloze.length);
+    console.log(
+      "[StarHub] Questions with images:",
+      normalized.filter(question => question.imageUrl).length
+    );
 
     return normalized;
 
@@ -505,9 +586,30 @@ function filterQuestions(questions, params = {}) {
     }
 
     if (params.hasPassage !== undefined) {
-      const required = String(params.hasPassage).toLowerCase() === "true";
+      const required =
+        String(params.hasPassage).toLowerCase() === "true";
 
       if (Boolean(question.hasPassage) !== required) {
+        return false;
+      }
+    }
+
+    // Filter questions that have a valid image URL.
+    if (params.hasImage !== undefined) {
+      const required =
+        String(params.hasImage).toLowerCase() === "true";
+
+      if (Boolean(question.imageUrl) !== required) {
+        return false;
+      }
+    }
+
+    // Allow a caller to request a specific question provider.
+    if (params.source) {
+      if (
+        normalizeText(question.source).toLowerCase() !==
+        normalizeText(params.source).toLowerCase()
+      ) {
         return false;
       }
     }
@@ -541,7 +643,11 @@ async function getQuestions(params = {}) {
 
   questions = filterQuestions(questions, normalizedParams);
 
-  if (questions.length < normalizedParams.limit) {
+  // When a source is explicitly requested, do not mix providers.
+  if (
+    !normalizedParams.source &&
+    questions.length < normalizedParams.limit
+  ) {
     const fallback =
       exam === "JAMB"
         ? await loadMyQuest(normalizedParams)
@@ -714,6 +820,75 @@ app.get("/api/passages/diagnostics", async (req, res) => {
 
   } catch (error) {
     console.error("[Passage diagnostics]", error);
+
+    res.status(500).json({
+      success: false,
+      error: error.message
+    });
+  }
+});
+
+// ======================================================
+// IMAGE QUESTION DIAGNOSTICS
+// ======================================================
+
+app.get("/api/images/diagnostics", async (req, res) => {
+  try {
+    const questions = await loadStarHub();
+
+    const nonEnglish = questions.filter(question =>
+      normalizeSubject(question.subject) !== "english-language" &&
+      String(question.exam || "JAMB").toLowerCase() === "jamb"
+    );
+
+    const bySubject = {};
+    const bySubjectAndYear = {};
+
+    for (const question of nonEnglish) {
+      const subject = normalizeSubject(question.subject) || "unknown";
+      const year = String(question.year ?? "unknown");
+
+      bySubject[subject] ||= {
+        total: 0,
+        withImage: 0
+      };
+
+      bySubject[subject].total++;
+
+      if (question.imageUrl) {
+        bySubject[subject].withImage++;
+      }
+
+      bySubjectAndYear[subject] ||= {};
+
+      bySubjectAndYear[subject][year] ||= {
+        total: 0,
+        withImage: 0
+      };
+
+      bySubjectAndYear[subject][year].total++;
+
+      if (question.imageUrl) {
+        bySubjectAndYear[subject][year].withImage++;
+      }
+    }
+
+    res.json({
+      success: true,
+      source: "StarHub",
+
+      totals: {
+        nonEnglishQuestions: nonEnglish.length,
+        nonEnglishImageQuestions:
+          nonEnglish.filter(question => question.imageUrl).length
+      },
+
+      bySubject,
+      bySubjectAndYear
+    });
+
+  } catch (error) {
+    console.error("[Image diagnostics]", error);
 
     res.status(500).json({
       success: false,
@@ -1527,6 +1702,7 @@ app.get("/", (req, res) => {
       "/api/questions",
       "/api/passages",
       "/api/passages/diagnostics",
+      "/api/images/diagnostics",
       "/api/waec-questions",
       "/api/post-utme-questions",
       "/api/exams",
@@ -1553,6 +1729,8 @@ app.listen(CONFIG.port, () => {
   console.log("Comprehension filtering: Enabled");
   console.log("Cloze-test filtering: Enabled");
   console.log("Passage grouping: Enabled");
+  console.log("Image URL normalization: Enabled");
+  console.log("Image-only/source filtering: Enabled");
   console.log("AI discovery: Automatic");
   console.log("xKiro: Primary");
   console.log(
