@@ -1,3 +1,4 @@
+
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
@@ -6,7 +7,6 @@ import crypto from "node:crypto";
 dotenv.config();
 
 const app = express();
-
 app.use(cors());
 app.use(express.json({ limit: "5mb" }));
 
@@ -64,7 +64,15 @@ function normalizeText(value) {
 }
 
 function normalizeSubject(value) {
-  return normalizeText(value).toLowerCase();
+  return normalizeText(value)
+    .toLowerCase()
+    .replace(/[\s_]+/g, "-");
+}
+
+function normalizeTopic(value) {
+  return normalizeText(value)
+    .toLowerCase()
+    .replace(/[\s_]+/g, "-");
 }
 
 function extractArray(data) {
@@ -137,6 +145,7 @@ async function fetchJSON(url, options = {}, timeout = 20000) {
 
 // ======================================================
 // QUESTION NORMALIZATION
+// IMPORTANT: PRESERVE STARHUB PASSAGE METADATA
 // ======================================================
 
 function normalizeOptions(options) {
@@ -193,6 +202,8 @@ function normalizeAnswer(answer, options = []) {
 }
 
 function normalizeQuestion(question, index = 0, source = "unknown") {
+  const metadata = question.metadata || {};
+
   const options = normalizeOptions(
     question.options ||
     question.option ||
@@ -208,16 +219,48 @@ function normalizeQuestion(question, index = 0, source = "unknown") {
     options
   );
 
+  const topic =
+    question.topic ||
+    question.topicName ||
+    metadata.topic ||
+    "";
+
+  const subtopic =
+    question.subtopic ||
+    question.subTopic ||
+    metadata.subtopic ||
+    "";
+
+  // StarHub stores passage content in section for some records.
+  const section = question.section || "";
+
+  const passageFlag =
+    question.hasPassage ??
+    metadata.hasPassage ??
+    Boolean(
+      section &&
+      (
+        normalizeTopic(topic).includes("comprehension") ||
+        normalizeTopic(topic).includes("cloze") ||
+        normalizeTopic(subtopic).includes("comprehension") ||
+        normalizeTopic(subtopic).includes("cloze")
+      )
+    );
+
+  const passage =
+    question.passage ||
+    question.comprehension ||
+    question.comprehensionPassage ||
+    (passageFlag ? section : null) ||
+    null;
+
   const id =
     question.id ||
     question.questionId ||
     question.question_id ||
     hash(JSON.stringify({
-      question:
-        question.question ||
-        question.text ||
-        question.questionText ||
-        "",
+      question: question.question || question.text || "",
+      year: question.year,
       index,
       source
     })).slice(0, 20);
@@ -253,20 +296,24 @@ function normalizeQuestion(question, index = 0, source = "unknown") {
       "JAMB",
 
     year:
-      question.year ||
-      question.examYear ||
+      question.year ??
+      question.examYear ??
       null,
 
-    topic:
-      question.topic ||
-      question.topicName ||
-      "",
+    // Preserve classification information.
+    topic,
+    subtopic,
 
-    passage:
-      question.passage ||
-      question.comprehension ||
-      question.comprehensionPassage ||
-      null,
+    metadata: {
+      ...metadata,
+      topic,
+      subtopic
+    },
+
+    // Passage information required by exam.php.
+    section,
+    hasPassage: Boolean(passageFlag),
+    passage,
 
     instruction:
       question.instruction ||
@@ -316,19 +363,49 @@ function setCachedData(key, value) {
 // ======================================================
 
 async function loadStarHub() {
-  if (!CONFIG.starHubUrl) return [];
+  if (!CONFIG.starHubUrl) {
+    console.error("[StarHub] STARHUB_DATA_URL is missing");
+    return [];
+  }
 
   try {
     const data = await fetchJSON(CONFIG.starHubUrl);
+
     let questions = extractArray(data);
 
     if (!questions.length && data && typeof data === "object") {
       questions = [data];
     }
 
-    return questions.map((question, index) =>
+    const normalized = questions.map((question, index) =>
       normalizeQuestion(question, index, "StarHub")
     );
+
+    const english = normalized.filter(question =>
+      normalizeSubject(question.subject) === "english-language"
+    );
+
+    const passages = english.filter(question =>
+      question.hasPassage
+    );
+
+    const comprehension = passages.filter(question =>
+      normalizeTopic(question.topic).includes("comprehension") ||
+      normalizeTopic(question.subtopic).includes("comprehension")
+    );
+
+    const cloze = passages.filter(question =>
+      normalizeTopic(question.subtopic).includes("cloze")
+    );
+
+    console.log("[StarHub] Loaded:", normalized.length);
+    console.log("[StarHub] English:", english.length);
+    console.log("[StarHub] Passage questions:", passages.length);
+    console.log("[StarHub] Comprehension:", comprehension.length);
+    console.log("[StarHub] Cloze:", cloze.length);
+
+    return normalized;
+
   } catch (error) {
     console.error("[StarHub]", error.message);
     return [];
@@ -348,6 +425,7 @@ async function loadMyQuest(params = {}) {
     return extractArray(data).map((question, index) =>
       normalizeQuestion(question, index, "MyQuest")
     );
+
   } catch (error) {
     console.error("[MyQuest]", error.message);
     return [];
@@ -371,6 +449,7 @@ async function loadAloc(params = {}) {
     return extractArray(data).map((question, index) =>
       normalizeQuestion(question, index, "ALOC")
     );
+
   } catch (error) {
     console.error("[ALOC]", error.message);
     return [];
@@ -383,6 +462,7 @@ async function loadAloc(params = {}) {
 
 function filterQuestions(questions, params = {}) {
   return questions.filter(question => {
+
     if (
       params.subject &&
       normalizeSubject(question.subject) !==
@@ -400,9 +480,18 @@ function filterQuestions(questions, params = {}) {
 
     if (
       params.topic &&
-      !normalizeText(question.topic)
-        .toLowerCase()
-        .includes(normalizeText(params.topic).toLowerCase())
+      !normalizeTopic(question.topic).includes(
+        normalizeTopic(params.topic)
+      )
+    ) {
+      return false;
+    }
+
+    if (
+      params.subtopic &&
+      !normalizeTopic(question.subtopic).includes(
+        normalizeTopic(params.subtopic)
+      )
     ) {
       return false;
     }
@@ -415,9 +504,21 @@ function filterQuestions(questions, params = {}) {
       return false;
     }
 
+    if (params.hasPassage !== undefined) {
+      const required = String(params.hasPassage).toLowerCase() === "true";
+
+      if (Boolean(question.hasPassage) !== required) {
+        return false;
+      }
+    }
+
     return true;
   });
 }
+
+// ======================================================
+// QUESTION RETRIEVAL
+// ======================================================
 
 async function getQuestions(params = {}) {
   const cacheKey = hash(JSON.stringify(params));
@@ -477,6 +578,151 @@ async function getQuestions(params = {}) {
 }
 
 // ======================================================
+// PASSAGE GROUPING
+// ======================================================
+
+function getPassageKey(question) {
+  const passage = normalizeText(question.passage || question.section);
+
+  if (!passage) return null;
+
+  return hash(
+    passage
+      .toLowerCase()
+      .replace(/\s+/g, " ")
+      .trim()
+  );
+}
+
+function groupPassageQuestions(questions) {
+  const groups = new Map();
+
+  for (const question of questions) {
+    if (!question.hasPassage) continue;
+
+    const passage = normalizeText(
+      question.passage || question.section
+    );
+
+    if (!passage) continue;
+
+    const key = getPassageKey(question);
+
+    if (!groups.has(key)) {
+      groups.set(key, {
+        passageId: key,
+        passage,
+        topic: question.topic,
+        subtopic: question.subtopic,
+        subject: question.subject,
+        year: question.year,
+        source: question.source,
+        questionCount: 0,
+        questions: []
+      });
+    }
+
+    const group = groups.get(key);
+
+    group.questionCount++;
+    group.questions.push(question);
+  }
+
+  return Array.from(groups.values());
+}
+
+// ======================================================
+// PASSAGE API
+// ======================================================
+
+app.get("/api/passages", async (req, res) => {
+  try {
+    const params = {
+      ...req.query,
+      exam: req.query.exam || "JAMB",
+      subject: req.query.subject || "english-language",
+      hasPassage: "true",
+      limit: 100
+    };
+
+    const result = await getQuestions(params);
+
+    const groups = groupPassageQuestions(result.questions);
+
+    res.json({
+      success: true,
+      count: groups.length,
+      questionCount: result.count,
+      passages: groups
+    });
+
+  } catch (error) {
+    console.error("[Passage API]", error);
+
+    res.status(500).json({
+      success: false,
+      error: error.message,
+      passages: []
+    });
+  }
+});
+
+// ======================================================
+// PASSAGE DIAGNOSTICS
+// ======================================================
+
+app.get("/api/passages/diagnostics", async (req, res) => {
+  try {
+    const questions = await loadStarHub();
+
+    const english = questions.filter(question =>
+      normalizeSubject(question.subject) === "english-language" &&
+      String(question.exam).toLowerCase() === "jamb"
+    );
+
+    const passages = english.filter(question =>
+      question.hasPassage
+    );
+
+    const comprehension = passages.filter(question =>
+      normalizeTopic(question.topic).includes("comprehension") ||
+      normalizeTopic(question.subtopic).includes("comprehension")
+    );
+
+    const cloze = passages.filter(question =>
+      normalizeTopic(question.subtopic).includes("cloze")
+    );
+
+    res.json({
+      success: true,
+      totals: {
+        allQuestions: questions.length,
+        englishQuestions: english.length,
+        passageQuestions: passages.length,
+        comprehensionQuestions: comprehension.length,
+        clozeQuestions: cloze.length
+      },
+      passageGroups: {
+        all: groupPassageQuestions(passages).length,
+        comprehension: groupPassageQuestions(comprehension).length,
+        cloze: groupPassageQuestions(cloze).length
+      },
+      availableYears: [
+        ...new Set(passages.map(question => question.year))
+      ].sort((a, b) => Number(a) - Number(b))
+    });
+
+  } catch (error) {
+    console.error("[Passage diagnostics]", error);
+
+    res.status(500).json({
+      success: false,
+      error: error.message
+    });
+  }
+});
+
+// ======================================================
 // AI MODEL DISCOVERY
 // ======================================================
 
@@ -505,7 +751,6 @@ function isFreeXKiroModel(model) {
     String(model.modality || model.type || "").toLowerCase();
 
   if (accessTier !== "free") return false;
-
   if (!isZeroPrice(pricing.input)) return false;
   if (!isZeroPrice(pricing.output)) return false;
 
@@ -547,6 +792,7 @@ async function discoverXKiroModels() {
         accessTier: model.access_tier,
         contextLength: model.context_length || null
       }));
+
   } catch (error) {
     console.error("[xKiro discovery]", error.message);
     return [];
@@ -576,9 +822,7 @@ async function discoverGroqModels() {
       .filter(model => {
         const id = String(model.id || "").toLowerCase();
 
-        if (!model.id || model.active === false) {
-          return false;
-        }
+        if (!model.id || model.active === false) return false;
 
         if (
           id.includes("whisper") ||
@@ -598,6 +842,7 @@ async function discoverGroqModels() {
         accessTier: "account-free-tier",
         contextLength: model.context_window || null
       }));
+
   } catch (error) {
     console.error("[Groq discovery]", error.message);
     return [];
@@ -612,8 +857,10 @@ async function getEligibleModels(forceRefresh = false) {
     return modelCatalog.models;
   }
 
-  const xKiroModels = await discoverXKiroModels();
-  const groqModels = await discoverGroqModels();
+  const [xKiroModels, groqModels] = await Promise.all([
+    discoverXKiroModels(),
+    discoverGroqModels()
+  ]);
 
   modelCatalog = {
     models: [
@@ -720,7 +967,7 @@ async function callModel(model, messages) {
 }
 
 // ======================================================
-// QUESTION EXPLANATION
+// AI EXPLANATION
 // ======================================================
 
 function buildExplanationPrompt(input) {
@@ -752,8 +999,8 @@ TASK:
 2. Explain why the correct answer is correct.
 3. Explain why every other option is incorrect.
 4. Do not invent unsupported facts.
-5. If the question is ambiguous, state the uncertainty.
-6. If a passage is supplied, use it where relevant.
+5. If ambiguous, state the uncertainty.
+6. Use the passage where relevant.
 7. Do not simply repeat a database answer.
 8. Return valid JSON only.
 
@@ -771,9 +1018,8 @@ OUTPUT:
   "reviewReason": null
 }
 
-Use the actual option labels supplied.
+Use actual option labels supplied.
 Confidence must be between 0 and 1.
-If uncertain, lower confidence and explain why.
 `;
 }
 
@@ -840,7 +1086,7 @@ function validateAIResult(result, options = []) {
 }
 
 // ======================================================
-// AI FALLBACK ENGINE — FIXED
+// AI FALLBACK ENGINE
 // ======================================================
 
 async function generateAIExplanation(input) {
@@ -856,14 +1102,12 @@ async function generateAIExplanation(input) {
     }
   ];
 
-  // Discover models from both providers.
   let catalog = await getEligibleModels();
 
   let available = catalog.filter(
     model => !isCoolingDown(model)
   );
 
-  // Refresh the catalogue if every discovered model is cooling down.
   if (!available.length) {
     await getEligibleModels(true);
 
@@ -874,7 +1118,6 @@ async function generateAIExplanation(input) {
     );
   }
 
-  // Keep provider pools separate.
   const xKiroModels = available.filter(
     model => model.provider === "xKiro"
   );
@@ -885,15 +1128,10 @@ async function generateAIExplanation(input) {
 
   if (!xKiroModels.length && !groqModels.length) {
     throw new Error(
-      "No eligible free AI models are currently available. Check provider keys, model catalogues, and rate limits."
+      "No eligible free AI models are currently available."
     );
   }
 
-  // IMPORTANT:
-  // The attempt limit applies independently to each provider.
-  // xKiro gets its own attempts first.
-  // Groq gets its own attempts afterwards.
-  // A large xKiro catalogue can no longer block Groq fallback.
   const attemptQueue = [
     ...xKiroModels.slice(0, CONFIG.maxAttempts),
     ...groqModels.slice(0, CONFIG.maxAttempts)
@@ -903,9 +1141,7 @@ async function generateAIExplanation(input) {
 
   for (const model of attemptQueue) {
     try {
-      console.log(
-        `[AI] Trying ${model.provider}: ${model.id}`
-      );
+      console.log(`[AI] Trying ${model.provider}: ${model.id}`);
 
       const response = await callModel(model, messages);
 
@@ -930,6 +1166,7 @@ async function generateAIExplanation(input) {
         model: model.id,
         result
       };
+
     } catch (error) {
       console.error(
         `[AI] ${model.provider}/${model.id} failed:`,
@@ -948,12 +1185,12 @@ async function generateAIExplanation(input) {
   }
 
   throw new Error(
-    `All eligible xKiro and Groq models failed: ${JSON.stringify(errors)}`
+    `All eligible models failed: ${JSON.stringify(errors)}`
   );
 }
 
 // ======================================================
-// AI EXPLANATION CACHE AND REQUEST DEDUPLICATION
+// AI CACHE
 // ======================================================
 
 const aiCache = new Map();
@@ -974,9 +1211,7 @@ function setAICache(key, value) {
   if (aiCache.size >= CONFIG.cacheMax) {
     const oldestKey = aiCache.keys().next().value;
 
-    if (oldestKey) {
-      aiCache.delete(oldestKey);
-    }
+    if (oldestKey) aiCache.delete(oldestKey);
   }
 
   aiCache.set(key, {
@@ -1054,8 +1289,7 @@ app.post("/api/ai/explain", async (req, res) => {
           success: true,
           answer: response.result.answer,
           explanation: response.result.explanation,
-          optionExplanations:
-            response.result.optionExplanations,
+          optionExplanations: response.result.optionExplanations,
           confidence: response.result.confidence,
           reviewReason: response.result.reviewReason,
           provider: response.provider,
@@ -1073,6 +1307,7 @@ app.post("/api/ai/explain", async (req, res) => {
     pendingAIRequests.set(cacheKey, task);
 
     return res.json(await task);
+
   } catch (error) {
     console.error("[AI explanation]", error);
 
@@ -1118,6 +1353,7 @@ app.get("/api/ai/status", async (req, res) => {
         coolingDown: isCoolingDown(model)
       }))
     });
+
   } catch (error) {
     res.status(500).json({
       success: false,
@@ -1259,6 +1495,7 @@ app.get("/api/providers", async (req, res) => {
         }
       ]
     });
+
   } catch (error) {
     res.status(500).json({
       success: false,
@@ -1288,6 +1525,8 @@ app.get("/", (req, res) => {
     endpoints: [
       "/health",
       "/api/questions",
+      "/api/passages",
+      "/api/passages/diagnostics",
       "/api/waec-questions",
       "/api/post-utme-questions",
       "/api/exams",
@@ -1310,9 +1549,16 @@ app.listen(CONFIG.port, () => {
   console.log("========================================");
   console.log(`Port: ${CONFIG.port}`);
   console.log("Question sources: StarHub, MyQuest, ALOC");
+  console.log("Passage extraction: Enabled");
+  console.log("Comprehension filtering: Enabled");
+  console.log("Cloze-test filtering: Enabled");
+  console.log("Passage grouping: Enabled");
   console.log("AI discovery: Automatic");
   console.log("xKiro: Primary");
-  console.log("Groq: Free-tier fallback enabled:", CONFIG.groqFreeConfirmed);
+  console.log(
+    "Groq: Free-tier fallback:",
+    CONFIG.groqFreeConfirmed
+  );
   console.log("Hardcoded model IDs: None");
   console.log("========================================");
 });
