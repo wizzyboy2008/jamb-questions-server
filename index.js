@@ -2,6 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import crypto from 'node:crypto';
+import { startCorrectionWorker } from './correction-worker.js';
 dotenv.config();
 const app=express();
 app.use(cors());
@@ -89,4 +90,5 @@ for(const endpoint of ['exams','years','subjects'])app.get('/api/'+endpoint,asyn
 app.get('/api/providers',async(req,res)=>{const m=await discover();res.json({success:true,questionSources:[{name:'StarHub',configured:Boolean(C.star)},{name:'MyQuest',configured:Boolean(C.my)},{name:'ALOC',configured:Boolean(C.aloc)}],aiProviders:[{name:'xKiro',configured:Boolean(C.xkey),eligibleModels:m.filter(x=>x.provider==='xKiro').length},{name:'Groq',configured:Boolean(C.gkey),freeTierConfirmed:C.free,eligibleModels:m.filter(x=>x.provider==='Groq').length}]});});
 app.get('/health',(req,res)=>res.json({success:true,status:'online',service:'JAMB Questions Server',timestamp:new Date().toISOString()}));
 app.get('/',(req,res)=>res.json({success:true,message:'JAMB Questions API is running',endpoints:['/health','/api/questions','/api/exam-questions','/api/passages','/api/passages/diagnostics','/api/images/diagnostics','/api/waec-questions','/api/post-utme-questions','/api/exams','/api/years','/api/subjects','/api/providers','/api/ai/status','/api/ai/explain']}));
+if(process.env.CORRECTION_WORKER_ENABLED==='true') startCorrectionWorker({explain,normalize,optionsOf,imageOf,sourceUrl:C.star});
 app.listen(C.port,()=>console.log(`JAMB Questions Server running on ${C.port}`));
